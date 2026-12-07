@@ -4180,7 +4180,6 @@ mod tests {
         std::fs::write(&path, "theirs\n").unwrap();
         let err = crate::commands::common::verify_written_bytes(&path, b"ours\n").unwrap_err();
         assert_eq!(err.kind(), "CONCURRENT_MODIFICATION", "{err}");
-        assert_eq!(err.report_url(), None);
         // The other writer's content is preserved — we did not clobber it.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
     }

@@ -5,7 +5,9 @@
 //
 // Items consumed below come from `hashline::*`.
 
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+#[cfg(unix)]
+use std::io::BufRead;
+use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -28,56 +30,21 @@ fn main() {
     debug!(command = command_name(&cli.command), "parsed CLI arguments");
     info!(command = command_name(&cli.command), "command started");
 
-    // Daemon routing (skip for serve, mcp, guide, and update commands to
-    // avoid routing loops, unsupported tools, and remote self-updates).
-    // Explicit HASHLINE_SOCKET / HASHLINE_URL win; with neither set, a
-    // daemon at the hardcoded default socket / HTTP port is used
-    // automatically — SessionStart hooks cannot export env vars into
-    // later one-shot CLI processes (bd-4knw).
-    let should_route = !matches!(
-        &cli.command,
-        Commands::Serve(_)
-            | Commands::Mcp(_)
-            | Commands::Guide(_)
-            | Commands::Update(_)
-            | Commands::Session(_)
-            | Commands::AgentInstructions(_)
-            | Commands::Hook(_)
-    );
-
     // Resolve the daemon tool call up front. `None` means the command
     // uses flags the daemon cannot honor — run it locally rather than
     // silently dropping them (a dropped `--safe` would mean non-atomic
     // writes; a dropped `--json` would corrupt machine-readable output).
-    let route = if should_route {
-        daemon_route(&cli.command)
-    } else {
-        None
-    };
-
-    if let Some((tool_name, arguments)) = route {
-        let no_fallback = hashline::config::env_flag("HASHLINE_NO_FALLBACK");
-        for candidate in daemon_candidates() {
-            let explicit = candidate.is_explicit();
-            let result = match &candidate {
-                #[cfg(unix)]
-                DaemonCandidate::Socket { path, .. } => {
-                    route_via_socket(tool_name, &arguments, path)
-                }
-                #[cfg(not(unix))]
-                DaemonCandidate::Socket { .. } => continue,
-                DaemonCandidate::Http { url, .. } => route_via_http(
-                    tool_name,
-                    &arguments,
-                    url,
-                    if explicit {
-                        DAEMON_CONNECT_TIMEOUT
-                    } else {
-                        IMPLICIT_DAEMON_CONNECT_TIMEOUT
-                    },
-                ),
-            };
-            match result {
+    let route = daemon_route(&cli.command);
+    let legacy_url = std::env::var_os("HASHLINE_URL").is_some_and(|value| !value.is_empty());
+    let no_fallback = hashline::config::env_flag("HASHLINE_NO_FALLBACK");
+    #[cfg(unix)]
+    if let Some((tool_name, arguments)) = &route {
+        if let Some(DaemonSocket { path, explicit }) = select_daemon_socket(
+            std::env::var_os("HASHLINE_SOCKET").map(PathBuf::from),
+            legacy_url,
+            hashline::commands::serve::default_daemon_socket(),
+        ) {
+            match route_via_socket((tool_name, arguments), &path, &cli.command) {
                 Ok(exit_code) => {
                     std::process::exit(exit_code);
                 }
@@ -90,9 +57,8 @@ fn main() {
                         eprintln!("hashline daemon error: {e}");
                         std::process::exit(1);
                     }
-                    // Connection-level failure only: the daemon never saw
-                    // the request, so local execution cannot double-apply
-                    // a mutation. Try the next candidate, then local.
+                    // The tool request was never sent. Falling back cannot
+                    // double-apply a mutation, even after a failed handshake.
                 }
                 Err(RouteError::Fatal(e)) => {
                     // The request may already have been executed by the
@@ -102,6 +68,14 @@ fn main() {
                 }
             }
         }
+    }
+    // A legacy URL must never send a request to an implicit daemon, or
+    // silently run a routable mutation locally when fallback is forbidden.
+    if route.is_some() && legacy_url && no_fallback {
+        eprintln!(
+            "hashline daemon error: HASHLINE_URL routing is no longer supported (no network access)"
+        );
+        std::process::exit(1);
     }
 
     if let Commands::Mcp(cmd) = &cli.command {
@@ -117,9 +91,6 @@ fn main() {
 
     let output_mode = output_mode_for(&cli.command);
     let json_pretty = json_pretty_for(&cli.command);
-    // The automatic update notice must know the command before `cli` is
-    // moved into `run`.
-    let update_notice_allowed = hashline::update::notice_eligible(&cli.command);
     // Wrap stdout/stderr in BufWriter so large outputs (e.g. `read --json`
     // on a 200k-line file) don't take one syscall per write — serde_json
     // emits many small writes per record, and a fresh `io::stdout()` handle
@@ -153,12 +124,6 @@ fn main() {
     // closed pipe fails at process exit.
     let _ = stdout.flush();
     let _ = stderr.flush();
-
-    // Best-effort outdated-version notice, after all command output. Gated
-    // on a terminal stderr so agent pipelines keep byte-identical output.
-    if exit_code == 0 && update_notice_allowed {
-        hashline::update::maybe_print_update_notice(io::stderr().is_terminal());
-    }
 
     std::process::exit(exit_code);
 }
@@ -263,7 +228,14 @@ struct SharedFileWriter {
 impl SharedFileWriter {
     fn new(path: &Path) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            if parent.ends_with(".hashline") {
+                // Logging is usually the first creator of the daemon's directory.
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.recursive(true).create(parent)?;
         }
 
         let file = std::fs::OpenOptions::new()
@@ -375,6 +347,29 @@ fn run<W: Write, E: Write>(cli: Cli, stdout: &mut W, stderr: &mut E) -> Result<i
     hashline::orchestration::run_command(cli.command, stdout, stderr).map(|(code, _)| code)
 }
 
+/// A hook's shared daemon may have started in a different workspace. Never
+/// let discovery reinterpret a caller-relative path, a lossy filename or
+/// CLI input syntax as literal MCP arguments, even via a session export.
+#[cfg(unix)]
+fn can_auto_route(command: &Commands) -> bool {
+    let portable = |path: &Path| path.is_absolute() && path.to_str().is_some();
+    match command {
+        Commands::Read(cmd) => portable(&cmd.file),
+        Commands::FindBlock(cmd) => portable(&cmd.file),
+        Commands::Remove(cmd) => portable(&cmd.file),
+        Commands::Rename(cmd) => portable(&cmd.src) && portable(&cmd.dst),
+        Commands::Write(cmd) => portable(&cmd.file) && cmd.content != "-",
+        Commands::Patch(cmd) => {
+            portable(&cmd.file)
+                && cmd.patch != "-"
+                && !cmd.patch.starts_with('@')
+                // MCP patch rejects file operations (REM/MV); the CLI supports them.
+                && hashline::parser::parse_patch(&cmd.patch).2.is_none()
+        }
+        _ => false,
+    }
+}
+
 /// Map a CLI command to the MCP tool name and arguments the daemon
 /// expects, or `None` when the command uses flags the daemon cannot
 /// honor (in which case the caller runs it locally — never silently
@@ -425,10 +420,11 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
                     "json": cmd.json,
                     // The MCP tool calls this `return_updated_anchors`;
                     // the CLI flag/env var is `emit_anchors`.
-                    "return_updated_anchors": cmd.emit_anchors,
+                    "return_updated_anchors": cmd.emit_anchors || hashline::commands::patch::emit_anchors_from_env(),
+                    "strict": cmd.strict || hashline::commands::patch::strict_from_env(),
                     // Forwarded so a --lock patch routed to the daemon is
                     // still serialized by the daemon while it applies.
-                    "lock": cmd.lock,
+                    "lock": cmd.lock || hashline::config::env_flag("HASHLINE_LOCK"),
                 }),
             ))
         }
@@ -484,12 +480,11 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
                 }),
             ))
         }
-        Commands::Search(_) => None, // daemon has no search tool yet; run locally
-        Commands::Verify(_) => None, // daemon has no verify tool yet; run locally
-        Commands::Guide(_)
+        Commands::Search(_)
+        | Commands::Verify(_)
+        | Commands::Guide(_)
         | Commands::Serve(_)
         | Commands::Mcp(_)
-        | Commands::Update(_)
         | Commands::Session(_)
         | Commands::AgentInstructions(_)
         | Commands::Hook(_) => None,
@@ -498,128 +493,47 @@ fn daemon_route(command: &Commands) -> Option<(&'static str, Value)> {
 
 /// Why a daemon-routed command failed.
 ///
-/// `Connect` means the request never reached the daemon, so falling back
+/// `Connect` means no tool call reached the daemon, so falling back
 /// to local execution cannot double-apply a mutation. `Fatal` means the
 /// request may already have been executed (or the daemon answered with
 /// an error) — falling back could run the mutation twice, so the caller
 /// must surface the error instead.
+#[cfg(unix)]
 enum RouteError {
     Connect(String),
     Fatal(String),
 }
 
-/// Timeouts for daemon routing. Without them a wedged daemon hangs every
-/// CLI invocation indefinitely (a 21.5s connect stall was verified).
-const DAEMON_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-/// Connect budget for an implicitly discovered default HTTP daemon.
-/// Localhost refusal is normally immediate; this only bounds a
-/// blackholed/filtered default port so automatic routing cannot stall
-/// an otherwise local command (same budget `session start` probes with).
-const IMPLICIT_DAEMON_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+/// IO timeout for Unix-socket daemon routing. Without it a wedged daemon
+/// hangs every CLI invocation indefinitely.
+#[cfg(unix)]
 const DAEMON_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// One daemon endpoint a CLI command may route through, in try order.
-///
-/// `explicit` endpoints come from `HASHLINE_SOCKET` / `HASHLINE_URL` and
-/// keep their historical semantics (including `HASHLINE_NO_FALLBACK`).
-/// Implicit endpoints are the hardcoded defaults used when neither env
-/// var is set, so a daemon started by a SessionStart hook is found by
-/// later one-shot CLI calls without any exported env (bd-4knw).
-#[derive(Debug, PartialEq, Eq)]
-enum DaemonCandidate {
-    // Never constructed off Unix (no Unix-socket daemon there); the
-    // variant keeps candidate selection platform-independent.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    Socket {
-        path: PathBuf,
-        explicit: bool,
-    },
-    Http {
-        url: String,
-        explicit: bool,
-    },
-}
-
-impl DaemonCandidate {
-    fn is_explicit(&self) -> bool {
-        match self {
-            Self::Socket { explicit, .. } | Self::Http { explicit, .. } => *explicit,
-        }
-    }
-}
-
-/// Get the daemon socket path from the HASHLINE_SOCKET env var.
 #[cfg(unix)]
-fn get_socket_env() -> Option<PathBuf> {
-    std::env::var("HASHLINE_SOCKET").ok().map(PathBuf::from)
+#[derive(Debug, PartialEq, Eq)]
+struct DaemonSocket {
+    path: PathBuf,
+    explicit: bool,
 }
 
-/// Get the daemon URL from the HASHLINE_URL env var.
-fn get_url_env() -> Option<String> {
-    std::env::var("HASHLINE_URL").ok()
-}
-
-/// Pure candidate selection, split out for tests.
-///
-/// Any explicit env endpoint suppresses implicit discovery entirely:
-/// an explicitly configured (but unreachable) daemon must not silently
-/// reroute to a different default daemon. With no env endpoints, the
-/// default Unix socket is tried only when its file exists (never dial
-/// a path nobody created), then the default HTTP daemon — the mode
-/// `session start` uses by default on every platform. The HTTP probe
-/// only connects; it never binds or starts anything.
-fn select_daemon_candidates(
+/// SessionStart hooks cannot export env vars into later CLI processes.
+/// Discover their socket only when no endpoint was explicitly configured.
+#[cfg(unix)]
+fn select_daemon_socket(
     socket_env: Option<PathBuf>,
-    url_env: Option<String>,
-    default_socket: Option<PathBuf>,
-) -> Vec<DaemonCandidate> {
-    if socket_env.is_some() || url_env.is_some() {
-        let mut candidates = Vec::new();
-        if let Some(path) = socket_env {
-            candidates.push(DaemonCandidate::Socket {
-                path,
-                explicit: true,
-            });
-        }
-        if let Some(url) = url_env {
-            candidates.push(DaemonCandidate::Http {
-                url,
-                explicit: true,
-            });
-        }
-        return candidates;
-    }
-    let mut candidates = Vec::new();
-    if let Some(path) = default_socket {
-        candidates.push(DaemonCandidate::Socket {
+    legacy_url: bool,
+    default_socket: PathBuf,
+) -> Option<DaemonSocket> {
+    if let Some(path) = socket_env {
+        return Some(DaemonSocket {
             path,
-            explicit: false,
+            explicit: true,
         });
     }
-    candidates.push(DaemonCandidate::Http {
-        url: format!(
-            "http://127.0.0.1:{}",
-            hashline::commands::session::DEFAULT_HTTP_PORT
-        ),
+    (!legacy_url && default_socket.exists()).then_some(DaemonSocket {
+        path: default_socket,
         explicit: false,
-    });
-    candidates
-}
-
-/// Resolve the daemon candidates for this process from env + defaults.
-fn daemon_candidates() -> Vec<DaemonCandidate> {
-    #[cfg(unix)]
-    let socket_env = get_socket_env();
-    #[cfg(not(unix))]
-    let socket_env = None;
-    #[cfg(unix)]
-    let default_socket = {
-        let path = hashline::commands::serve::default_daemon_socket();
-        path.exists().then_some(path)
-    };
-    #[cfg(not(unix))]
-    let default_socket = None;
-    select_daemon_candidates(socket_env, get_url_env(), default_socket)
+    })
 }
 
 /// Heuristic for daemon text that reports failure without the MCP
@@ -628,6 +542,7 @@ fn daemon_candidates() -> Vec<DaemonCandidate> {
 /// daemons may not set `isError` at all. Command success output always
 /// starts with `OK `, `[`, `{`, or `Dry-run`, so an `Error` prefix is a
 /// reliable failure signal.
+#[cfg(any(unix, test))]
 fn daemon_text_is_error(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with("Error:") || t.starts_with("Error ")
@@ -641,6 +556,7 @@ fn daemon_text_is_error(text: &str) -> bool {
 /// Without this, a routed command reports exit 0 for every error and
 /// writes the error text into the machine-readable stdout stream, so a
 /// caller sees a failed edit as a successful one.
+#[cfg(any(unix, test))]
 fn emit_daemon_result(result: &Value) -> i32 {
     let mut is_error = result
         .get("isError")
@@ -674,6 +590,7 @@ fn emit_daemon_result(result: &Value) -> i32 {
 /// (`{stdout, stderr, exit_code, data}`) rather than the current MCP
 /// shape, where `structuredContent` is the tool handler's own object
 /// and the human-readable output lives in `result.content[].text`.
+#[cfg(any(unix, test))]
 fn is_legacy_daemon_envelope(content: &Value) -> bool {
     content.is_object()
         && ["stdout", "stderr", "exit_code", "data"]
@@ -685,8 +602,9 @@ fn is_legacy_daemon_envelope(content: &Value) -> bool {
 /// envelope a daemon returns inside `structuredContent`, and return the
 /// exit code. Failure is detected via `isError` on either the outer
 /// result or the structured content itself, or an `Error`-prefixed
-/// payload — older daemons and the HTTP wrapper nest `isError` inside
+/// payload — older daemons may nest `isError` inside
 /// `structuredContent`, which a top-level-only check would miss.
+#[cfg(any(unix, test))]
 fn emit_structured_daemon_content(content: &Value, outer_is_error: bool) -> i32 {
     let mut is_error = outer_is_error
         || content
@@ -754,6 +672,7 @@ fn emit_structured_daemon_content(content: &Value, outer_is_error: bool) -> i32 
 ///    [`emit_daemon_result`]. When neither text nor envelope is present,
 ///    the structured object itself is printed so the caller is not left
 ///    with silent empty output.
+#[cfg(any(unix, test))]
 fn emit_daemon_response(result: Option<&Value>) -> i32 {
     let Some(result) = result else {
         return 0;
@@ -795,16 +714,35 @@ fn emit_daemon_response(result: Option<&Value>) -> i32 {
 /// Route a CLI command through a Unix socket daemon.
 #[cfg(unix)]
 fn route_via_socket(
-    tool_name: &str,
-    arguments: &Value,
-    socket_path: &Path,
+    (tool_name, arguments): (&str, &Value),
+    path: &Path,
+    command: &Commands,
 ) -> Result<i32, RouteError> {
+    use hashline::commands::serve;
+
+    let managed = serve::is_default_socket(path);
+    let verified;
+    let socket_path = if managed {
+        verified = serve::private_daemon_socket()
+            .ok_or_else(|| RouteError::Connect("untrusted default daemon path".into()))?;
+        if !can_auto_route(command) {
+            return Err(RouteError::Connect(
+                "default daemon requires absolute paths and literal inputs".into(),
+            ));
+        }
+        verified.as_path()
+    } else {
+        path
+    };
     let stream = UnixStream::connect(socket_path).map_err(|e| {
         RouteError::Connect(format!(
             "cannot connect to daemon at {}: {e}",
             socket_path.display()
         ))
     })?;
+    if managed {
+        serve::verify_local_daemon(&stream).map_err(|e| RouteError::Connect(e.to_string()))?;
+    }
     // Bound every subsequent read/write so a wedged daemon cannot hang
     // the CLI forever.
     stream
@@ -857,184 +795,12 @@ fn route_via_socket(
     Ok(emit_daemon_response(response.get("result")))
 }
 
-/// Parse `HASHLINE_URL` into `(host, port)`.
-///
-/// Accepts `http://host[:port][/path]`, `https://host[:port][/path]`
-/// (dialed as plain HTTP — the daemon has no TLS), `host:port`, or a
-/// bare `host`. The default port is 17300. IPv6 literals in brackets
-/// are supported. Malformed values are an error, never a silent
-/// mis-parse (previously `https://h` produced host `"https"` and
-/// `http://h:9999/path` reset the port to 17300).
-fn parse_daemon_url(url: &str) -> Result<(String, u16), String> {
-    const DEFAULT_PORT: u16 = hashline::commands::session::DEFAULT_HTTP_PORT;
-    let trimmed = url.trim();
-    let rest = match trimmed.split_once("://") {
-        Some((scheme, rest)) => {
-            let scheme = scheme.to_ascii_lowercase();
-            if scheme != "http" && scheme != "https" {
-                return Err(format!(
-                    "unsupported HASHLINE_URL scheme '{scheme}' (expected http:// or https://)"
-                ));
-            }
-            rest
-        }
-        None => trimmed,
-    };
-    // Authority ends at the first path/query/fragment delimiter.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() {
-        return Err(format!("HASHLINE_URL '{url}' has no host"));
-    }
-
-    // Bracketed IPv6 literal: [::1] or [::1]:8080
-    if authority.starts_with('[') {
-        let close = authority
-            .find(']')
-            .ok_or_else(|| format!("unterminated IPv6 literal in HASHLINE_URL '{url}'"))?;
-        let host = &authority[1..close];
-        let after = &authority[close + 1..];
-        let port = match after.strip_prefix(':') {
-            Some(p) => p
-                .parse::<u16>()
-                .map_err(|_| format!("invalid port in HASHLINE_URL '{url}'"))?,
-            None if after.is_empty() => DEFAULT_PORT,
-            None => return Err(format!("unexpected text after IPv6 host in '{url}'")),
-        };
-        return Ok((host.to_string(), port));
-    }
-
-    match authority.rsplit_once(':') {
-        Some((host, port_str)) => {
-            if host.is_empty() {
-                return Err(format!("missing host in HASHLINE_URL '{url}'"));
-            }
-            let port = port_str
-                .parse::<u16>()
-                .map_err(|_| format!("invalid port in HASHLINE_URL '{url}'"))?;
-            Ok((host.to_string(), port))
-        }
-        None => Ok((authority.to_string(), DEFAULT_PORT)),
-    }
-}
-
-/// Route a CLI command through an HTTP daemon. Client-side only: this
-/// connects to an already-running daemon, never binds or starts one.
-fn route_via_http(
-    tool_name: &str,
-    arguments: &Value,
-    url: &str,
-    connect_timeout: std::time::Duration,
-) -> Result<i32, RouteError> {
-    // Parse URL to get host and port. A malformed HASHLINE_URL is a
-    // configuration problem, not a daemon failure — classify as Connect
-    // so the caller may fall back to local execution.
-    let (host, port) = parse_daemon_url(url).map_err(RouteError::Connect)?;
-
-    // Resolve and dial with an explicit connect timeout — `TcpStream::
-    // connect` on a string address has none and a blackholed daemon
-    // address hung the CLI for 20+ seconds.
-    use std::net::ToSocketAddrs;
-    let addr = format!("{host}:{port}");
-    let addrs = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|e| RouteError::Connect(format!("cannot resolve daemon at {addr}: {e}")))?;
-    let mut stream = None;
-    let mut last_err = String::new();
-    for sock_addr in addrs {
-        match std::net::TcpStream::connect_timeout(&sock_addr, connect_timeout) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(e) => last_err = e.to_string(),
-        }
-    }
-    let mut stream = stream.ok_or_else(|| {
-        RouteError::Connect(format!("cannot connect to daemon at {addr}: {last_err}"))
-    })?;
-    stream
-        .set_read_timeout(Some(DAEMON_IO_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(DAEMON_IO_TIMEOUT)))
-        .map_err(|e| RouteError::Fatal(format!("cannot set daemon timeout: {e}")))?;
-
-    let request = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments,
-        },
-        "id": 1,
-    });
-
-    let body = serde_json::to_string(&request)
-        .map_err(|e| RouteError::Fatal(format!("json error: {e}")))?;
-
-    // `serve --http` requires a bearer token (bd-serve-http-unauthenticated-
-    // 06tw): send it when the client can resolve one — HASHLINE_TOKEN env
-    // or the persisted ~/.hashline/http.token. A daemon that predates auth
-    // ignores the header.
-    let auth_header = hashline::commands::serve::read_http_token()
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
-
-    let http_request = format!(
-        "POST /rpc HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {}\r\n\r\n{}",
-        body.len(),
-        body,
-    );
-
-    use std::io::Write;
-    stream
-        .write_all(http_request.as_bytes())
-        .map_err(|e| RouteError::Fatal(format!("write error: {e}")))?;
-
-    let mut reader = io::BufReader::new(&stream);
-    let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .map_err(|e| RouteError::Fatal(format!("read error: {e}")))?;
-
-    // Read headers (case-insensitive names)
-    let mut content_length: usize = 0;
-    loop {
-        let mut header = String::new();
-        reader
-            .read_line(&mut header)
-            .map_err(|e| RouteError::Fatal(format!("read header error: {e}")))?;
-        let trimmed = header.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
-        }
-    }
-
-    let mut body_buf = vec![0u8; content_length];
-    reader
-        .read_exact(&mut body_buf)
-        .map_err(|e| RouteError::Fatal(format!("read body error: {e}")))?;
-
-    let response: Value = serde_json::from_slice(&body_buf)
-        .map_err(|e| RouteError::Fatal(format!("parse response error: {e}")))?;
-
-    if let Some(error) = response.get("error") {
-        let msg = error["message"].as_str().unwrap_or("unknown error");
-        return Err(RouteError::Fatal(msg.to_string()));
-    }
-
-    Ok(emit_daemon_response(response.get("result")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        DaemonCandidate, daemon_route, daemon_text_is_error, default_log_path,
-        emit_daemon_response, emit_daemon_result, emit_structured_daemon_content,
-        is_legacy_daemon_envelope, parse_daemon_url, run, select_daemon_candidates, tracing_filter,
+        daemon_route, daemon_text_is_error, default_log_path, emit_daemon_response,
+        emit_daemon_result, emit_structured_daemon_content, is_legacy_daemon_envelope, run,
+        tracing_filter,
     };
     use hashline::cli::{
         Cli, Commands, FindBlockCmd, PatchCmd, ReadCmd, RemoveCmd, RenameCmd, WriteCmd,
@@ -1087,87 +853,33 @@ mod tests {
         assert_eq!(path, PathBuf::from("/tmp/test-home/.hashline/hashline.log"));
     }
 
-    // ---- Default daemon discovery (bd-4knw) ------------------------------
-    //
-    // SessionStart hooks cannot export HASHLINE_SOCKET/HASHLINE_URL into
-    // later one-shot CLI processes, so with neither env var set the CLI
-    // must find a daemon at the hardcoded defaults on its own.
-
+    #[cfg(unix)]
     #[test]
-    fn explicit_env_endpoints_suppress_implicit_defaults() {
-        // Env wins: no implicit default is appended, so an unreachable
-        // explicit daemon cannot silently reroute to a different one.
-        let candidates = select_daemon_candidates(
-            Some(PathBuf::from("/tmp/custom.sock")),
-            None,
-            Some(PathBuf::from("/home/u/.hashline/daemon.sock")),
-        );
-        assert_eq!(
-            candidates,
-            vec![DaemonCandidate::Socket {
-                path: PathBuf::from("/tmp/custom.sock"),
-                explicit: true,
-            }]
-        );
+    fn explicit_endpoints_suppress_implicit_discovery() {
+        use super::{DaemonSocket, select_daemon_socket};
 
-        let candidates = select_daemon_candidates(
-            None,
-            Some("http://127.0.0.1:9999".to_string()),
-            Some(PathBuf::from("/home/u/.hashline/daemon.sock")),
-        );
+        let home = tempfile::tempdir().unwrap();
+        let default = home.path().join("daemon.sock");
+        let custom = home.path().join("custom.sock");
+        assert_eq!(select_daemon_socket(None, false, default.clone()), None);
+        let _listener = std::os::unix::net::UnixListener::bind(&default).unwrap();
         assert_eq!(
-            candidates,
-            vec![DaemonCandidate::Http {
-                url: "http://127.0.0.1:9999".to_string(),
-                explicit: true,
-            }]
-        );
-
-        // Both set: historical order, socket first.
-        let candidates = select_daemon_candidates(
-            Some(PathBuf::from("/tmp/custom.sock")),
-            Some("http://127.0.0.1:9999".to_string()),
-            None,
-        );
-        assert_eq!(candidates.len(), 2);
-        assert!(matches!(candidates[0], DaemonCandidate::Socket { .. }));
-        assert!(matches!(candidates[1], DaemonCandidate::Http { .. }));
-    }
-
-    #[test]
-    fn no_env_tries_existing_default_socket_then_default_http() {
-        let candidates = select_daemon_candidates(
-            None,
-            None,
-            Some(PathBuf::from("/home/u/.hashline/daemon.sock")),
-        );
-        assert_eq!(
-            candidates,
-            vec![
-                DaemonCandidate::Socket {
-                    path: PathBuf::from("/home/u/.hashline/daemon.sock"),
-                    explicit: false,
-                },
-                DaemonCandidate::Http {
-                    url: "http://127.0.0.1:17300".to_string(),
-                    explicit: false,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn no_env_no_socket_file_tries_only_default_http() {
-        // The default socket is only dialed when its file exists; the
-        // HTTP default (session start's default mode) is still probed.
-        let candidates = select_daemon_candidates(None, None, None);
-        assert_eq!(
-            candidates,
-            vec![DaemonCandidate::Http {
-                url: "http://127.0.0.1:17300".to_string(),
+            select_daemon_socket(None, false, default.clone()),
+            Some(DaemonSocket {
+                path: default.clone(),
                 explicit: false,
-            }]
+            })
         );
+        assert_eq!(select_daemon_socket(None, true, default.clone()), None);
+        for legacy_url in [false, true] {
+            assert_eq!(
+                select_daemon_socket(Some(custom.clone()), legacy_url, default.clone()),
+                Some(DaemonSocket {
+                    path: custom.clone(),
+                    explicit: true,
+                })
+            );
+        }
     }
 
     #[test]
@@ -1219,7 +931,7 @@ mod tests {
 
     #[test]
     fn daemon_structured_error_nested_iserror_exits_non_zero() {
-        // The HTTP daemon wraps the CallToolResult inside structuredContent;
+        // Older daemons may wrap the CallToolResult inside structuredContent;
         // isError lives on the inner object, not the outer result.
         let content = serde_json::json!({
             "content": [{"type": "text", "text": "Error: file not found: x"}],
@@ -1386,7 +1098,7 @@ mod tests {
             verbose: false,
             safe: false,
             emit_anchors: true,
-            strict: false,
+            strict: true,
             lock: true,
             input_format: hashline::cli::InputFormat::Text,
         });
@@ -1395,6 +1107,7 @@ mod tests {
         assert_eq!(args["dry_run"], true);
         assert_eq!(args["return_updated_anchors"], true);
         assert_eq!(args["lock"], true);
+        assert_eq!(args["strict"], true);
         assert_eq!(args["file"], "a.txt");
 
         // --json maps onto the tool's json argument on patch/write/read.
@@ -1438,48 +1151,6 @@ mod tests {
         // unreachable!() and panicked when a daemon was reachable.
         let guide = Commands::Guide(hashline::cli::GuideCmd { json: false });
         assert!(daemon_route(&guide).is_none());
-    }
-
-    // ---- HASHLINE_URL parsing (bd-env-vars-home-4j8) --------------------
-
-    #[test]
-    fn parse_daemon_url_handles_schemes_and_paths() {
-        assert_eq!(
-            parse_daemon_url("http://127.0.0.1:17300").unwrap(),
-            ("127.0.0.1".to_string(), 17300)
-        );
-        // https scheme must not leak into the host
-        assert_eq!(
-            parse_daemon_url("https://daemon.local:9999/path").unwrap(),
-            ("daemon.local".to_string(), 9999)
-        );
-        // path must not reset the port
-        assert_eq!(
-            parse_daemon_url("http://host:9999/path").unwrap(),
-            ("host".to_string(), 9999)
-        );
-        // bare host:port and bare host
-        assert_eq!(
-            parse_daemon_url("host:1234").unwrap(),
-            ("host".to_string(), 1234)
-        );
-        assert_eq!(
-            parse_daemon_url("host").unwrap(),
-            ("host".to_string(), 17300)
-        );
-        // IPv6
-        assert_eq!(
-            parse_daemon_url("http://[::1]:8080").unwrap(),
-            ("::1".to_string(), 8080)
-        );
-    }
-
-    #[test]
-    fn parse_daemon_url_rejects_malformed() {
-        assert!(parse_daemon_url("https://").is_err());
-        assert!(parse_daemon_url("ftp://host").is_err());
-        assert!(parse_daemon_url("http://host:notaport").is_err());
-        assert!(parse_daemon_url("").is_err());
     }
 
     #[test]

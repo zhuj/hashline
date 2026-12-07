@@ -7,9 +7,7 @@
 //!
 //! * A process-global registry of cancelled request ids. It is global
 //!   (not per-session) so a cancel arriving on one daemon connection can
-//!   stop work running on another, and so an HTTP cancel — each HTTP
-//!   request is its own connection — can reach a long operation on the
-//!   Unix socket. Entries are consumed when the request they name
+//!   stop work running on another. Entries are consumed when the request they name
 //!   finishes, and the set is capped so a client spamming cancels cannot
 //!   grow it without bound.
 //! * A per-thread execution context: the id of the request running on
@@ -197,8 +195,7 @@ pub fn was_cancelled() -> bool {
 /// executing on this thread, when the client supplied a `progressToken`
 /// and the transport provides a sink. Silent no-op otherwise — a token
 /// the client never supplied never produces a notification, and a
-/// transport without a sink (HTTP, which answers with a single
-/// response) emits nothing.
+/// transport without a sink emits nothing.
 pub fn emit_progress(progress: u64, total: u64) {
     emit_progress_message(progress, total, None);
 }

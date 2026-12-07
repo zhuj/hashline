@@ -710,7 +710,6 @@ mod tests {
         // this; the byte comparison must not.
         let err = verify_written_bytes(&file, b"world").unwrap_err();
         assert_eq!(err.kind(), "CONCURRENT_MODIFICATION");
-        assert_eq!(err.report_url(), None);
         // Missing file surfaces as Io, not a false OK.
         assert!(matches!(
             verify_written_bytes(&dir.path().join("nope.txt"), b""),

@@ -18,10 +18,18 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::sync::{Mutex, mpsc};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -39,15 +47,11 @@ pub const DEFAULT_SESSION_TTL_SECS: u64 = 6 * 60 * 60;
 /// Minimum accepted TTL. Guards against `--ttl 0` making every lease
 /// instantly expired and defeating the warm-cache purpose.
 pub const MIN_SESSION_TTL_SECS: u64 = 60;
-/// Default shared-daemon HTTP port (same default `HASHLINE_URL` assumes
-/// in the docs).
-pub const DEFAULT_HTTP_PORT: u16 = 17300;
-/// Seconds to wait for a freshly spawned daemon to accept connections
-/// before giving up and reporting `daemon_started=false` with the lease
-/// still registered (the agent can retry; nothing correctness-critical
-/// was lost).
+/// Bound the hook's wait for a daemon, even if a Unix connect stalls.
+#[cfg(unix)]
 const DAEMON_READY_TIMEOUT_SECS: u64 = 5;
 /// Poll interval while waiting for the spawned daemon to come up.
+#[cfg(unix)]
 const DAEMON_READY_POLL_MS: u64 = 100;
 
 /// Environment variable overriding the session-lease directory.
@@ -79,8 +83,6 @@ pub struct SessionLease {
     /// Seconds after `last_seen_unix_secs` before the lease is expired.
     pub ttl_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daemon_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_socket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_pid: Option<u32>,
@@ -111,8 +113,6 @@ struct SessionStartReport {
 
 #[derive(Clone, Debug, Serialize)]
 struct SessionEnv {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hashline_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hashline_socket: Option<String>,
     hashline_session_id: String,
@@ -250,7 +250,6 @@ fn run_start<W: Write, E: Write>(
         started_at_unix_secs: now,
         last_seen_unix_secs: now,
         ttl_secs,
-        daemon_url: None,
         daemon_socket: None,
         daemon_pid: None,
     });
@@ -265,30 +264,24 @@ fn run_start<W: Write, E: Write>(
         lease.started_at_unix_secs = now;
     }
 
-    let mut daemon_started = None;
-    match cmd.daemon {
-        DaemonMode::Http => {
-            let port = cmd.port.unwrap_or(DEFAULT_HTTP_PORT);
-            let url = format!("http://127.0.0.1:{port}");
-            let started = ensure_http_daemon(&url, port)?;
-            lease.daemon_url = Some(url);
-            lease.daemon_socket = None;
-            daemon_started = Some(started);
-        }
+    lease.daemon_socket = None;
+    lease.daemon_pid = None;
+    let daemon_started = match cmd.daemon {
+        #[cfg(unix)]
         DaemonMode::Socket => {
-            let socket = crate::commands::serve::default_daemon_socket();
-            let started = ensure_socket_daemon(&socket)?;
-            lease.daemon_socket = Some(socket.to_string_lossy().into_owned());
-            lease.daemon_url = None;
-            daemon_started = Some(started);
+            let started = crate::commands::serve::prepare_daemon_socket().and_then(|socket| {
+                let started = ensure_socket_daemon(&socket)?;
+                lease.daemon_socket = Some(socket.to_string_lossy().into_owned());
+                Some(started)
+            });
+            Some(started.unwrap_or(false))
         }
-        DaemonMode::None => {}
-    }
+        DaemonMode::None => None,
+    };
 
     write_lease(&lease_path, &lease)?;
 
     let env = SessionEnv {
-        hashline_url: lease.daemon_url.clone(),
         hashline_socket: lease.daemon_socket.clone(),
         hashline_session_id: lease.id.clone(),
         hashline_workspace: lease.workspace.clone(),
@@ -318,9 +311,6 @@ fn run_start<W: Write, E: Write>(
             report.session.workspace
         )?;
         writeln!(ctx.stdout(), "lease={}", report.lease_path)?;
-        if let Some(url) = &report.session.daemon_url {
-            writeln!(ctx.stdout(), "daemon_url={url}")?;
-        }
         if let Some(sock) = &report.session.daemon_socket {
             writeln!(ctx.stdout(), "daemon_socket={sock}")?;
         }
@@ -330,11 +320,8 @@ fn run_start<W: Write, E: Write>(
         if gc_removed > 0 {
             writeln!(ctx.stdout(), "gc_removed={gc_removed}")?;
         }
-        // Shell-friendly exports for harnesses that parse them. Routing
-        // to a default daemon is automatic (bd-4knw), so the socket/URL
-        // exports are only needed for a non-default endpoint (e.g.
-        // `session start --port`); the session/workspace exports let a
-        // later hook adopt the same lease.
+        // The session/workspace exports let a later hook adopt the same lease.
+        // The socket export lets harnesses select that daemon explicitly.
         writeln!(
             ctx.stdout(),
             "export HASHLINE_SESSION_ID={}",
@@ -345,9 +332,6 @@ fn run_start<W: Write, E: Write>(
             "export HASHLINE_WORKSPACE={}",
             shell_escape(&report.env.hashline_workspace)
         )?;
-        if let Some(url) = &report.env.hashline_url {
-            writeln!(ctx.stdout(), "export HASHLINE_URL={}", shell_escape(url))?;
-        }
         if let Some(sock) = &report.env.hashline_socket {
             writeln!(
                 ctx.stdout(),
@@ -410,9 +394,6 @@ fn run_status<W: Write, E: Write>(
                 entry.session.last_seen_unix_secs,
                 entry.session.ttl_secs
             )?;
-            if let Some(url) = &entry.session.daemon_url {
-                writeln!(ctx.stdout(), "  daemon_url={url}")?;
-            }
             if let Some(sock) = &entry.session.daemon_socket {
                 writeln!(ctx.stdout(), "  daemon_socket={sock}")?;
             }
@@ -642,6 +623,7 @@ fn write_lease(path: &Path, lease: &SessionLease) -> Result<(), HashlineError> {
 }
 
 fn read_lease(path: &Path) -> Result<SessionLease, HashlineError> {
+    // Ignore unknown fields so older HTTP leases retain their lifecycle data.
     let text = fs::read_to_string(path)?;
     serde_json::from_str(&text).map_err(HashlineError::from)
 }
@@ -739,95 +721,100 @@ fn shell_escape(value: &str) -> String {
 // Shared-daemon ensure (best-effort; never a correctness dependency)
 // ---------------------------------------------------------------------------
 
-/// Return `true` when a daemon was spawned by this call. If something
-/// already accepts TCP on `port`, the shared daemon is assumed live and
-/// nothing is spawned. Spawn failures degrade to `false`: the lease is
-/// still written and routing env vars still point at the expected URL,
-/// so a later manual `hashline serve` (or the next `session start`)
-/// completes the warm-up.
-fn ensure_http_daemon(url: &str, port: u16) -> Result<bool, HashlineError> {
-    if tcp_reachable(port) {
-        return Ok(false);
+#[cfg(unix)]
+enum SocketState {
+    Ready,
+    Startable,
+    Unavailable,
+}
+
+#[cfg(unix)]
+fn socket_state(socket: &Path) -> SocketState {
+    match fs::symlink_metadata(socket) {
+        Ok(metadata) if metadata.file_type().is_socket() => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return SocketState::Startable,
+        _ => return SocketState::Unavailable,
     }
-    let exe = current_exe()?;
-    // Detached child: stdin/stdout/stderr to null so the hook never
-    // blocks on a daemon inheriting the agent's pipes. `serve --detach`
-    // forks on Unix; on Windows the spawn itself backgrounds the process
-    // because we do not wait on it.
-    let spawned = Command::new(&exe)
-        .args(["serve", "--http", &port.to_string(), "--detach"])
+    match UnixStream::connect(socket) {
+        Ok(stream) if crate::commands::serve::verify_local_daemon(&stream).is_ok() => {
+            SocketState::Ready
+        }
+        Ok(_) => SocketState::Unavailable,
+        Err(e) => match e.kind() {
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound => SocketState::Startable,
+            _ => SocketState::Unavailable,
+        },
+    }
+}
+
+/// `Some` means the daemon is reachable; the value says whether we started it.
+#[cfg(unix)]
+fn ensure_socket_daemon(socket: &Path) -> Option<bool> {
+    // A full Unix listen backlog can block connect. Keep the caller on a
+    // deadline and allow at most one outstanding worker per process.
+    static ENSURE: Mutex<()> = Mutex::new(());
+    let deadline = Instant::now() + Duration::from_secs(DAEMON_READY_TIMEOUT_SECS);
+    let socket = socket.to_path_buf();
+    let (sender, receiver) = mpsc::channel();
+    let _worker = std::thread::Builder::new()
+        .spawn(move || {
+            let Ok(guard) = ENSURE.try_lock() else { return };
+            let ready = start_socket_daemon(&socket, deadline);
+            drop(guard);
+            let _ = sender.send(ready);
+        })
+        .ok()?;
+    receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
+}
+
+#[cfg(unix)]
+fn start_socket_daemon(socket: &Path, deadline: Instant) -> Option<bool> {
+    socket.to_str()?;
+    match socket_state(socket) {
+        SocketState::Ready => return Some(false),
+        SocketState::Unavailable => return None,
+        SocketState::Startable => {}
+    }
+    if Instant::now() >= deadline {
+        return None;
+    }
+
+    // Pin the child's HOME so `serve` uses the verified managed socket and PID paths.
+    let home = socket.parent()?.parent()?;
+    let mut launcher = Command::new(std::env::current_exe().ok()?)
+        .args(["serve", "--detach"])
+        // A final dot stops the HOME parser from trimming trailing path whitespace.
+        .env("HOME", home.join("."))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
-    let child = match spawned {
-        Ok(c) => c,
-        Err(_) => return Ok(false),
-    };
-    let _ = url;
-    // Best-effort readiness wait; timeout is not an error (the daemon
-    // may just be slow to bind under load).
-    let mut waited: u64 = 0;
-    while waited < DAEMON_READY_TIMEOUT_SECS * 1000 {
-        if tcp_reachable(port) {
-            return Ok(true);
+        .spawn()
+        .ok()?;
+    let mut status = None;
+    while Instant::now() < deadline {
+        if status.is_none() {
+            status = launcher.try_wait().ok().flatten();
         }
-        std::thread::sleep(Duration::from_millis(DAEMON_READY_POLL_MS));
-        waited += DAEMON_READY_POLL_MS;
-    }
-    // Daemon may still be starting; report started=true only when it
-    // answered, else false (honest signal for the hook log).
-    let _ = child;
-    Ok(false)
-}
-
-fn tcp_reachable(port: u16) -> bool {
-    let addr: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
-    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
-}
-
-/// Unix-socket variant. On non-Unix platforms there is no socket daemon:
-/// report `started=false` with the expected socket path still recorded
-/// in the lease so the hook output stays informative.
-fn ensure_socket_daemon(socket: &Path) -> Result<bool, HashlineError> {
-    #[cfg(unix)]
-    {
-        if socket.exists() {
-            // Something occupies the path; the daemon's own flock
-            // arbitration decides liveness. Assume live.
-            return Ok(false);
-        }
-        let exe = current_exe()?;
-        let spawned = Command::new(&exe)
-            .args(["serve", "--socket", &socket.to_string_lossy(), "--detach"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match spawned {
-            Ok(_) => {
-                let mut waited: u64 = 0;
-                while waited < DAEMON_READY_TIMEOUT_SECS * 1000 {
-                    if socket.exists() {
-                        return Ok(true);
-                    }
-                    std::thread::sleep(Duration::from_millis(DAEMON_READY_POLL_MS));
-                    waited += DAEMON_READY_POLL_MS;
-                }
-                Ok(false)
+        // Reap the detach launcher first. If it lost the lock, the
+        // concurrent winner may still be about to bind.
+        if let Some(exit) = &status {
+            match socket_state(socket) {
+                SocketState::Ready => return Some(exit.success()),
+                SocketState::Unavailable => return None,
+                SocketState::Startable => {}
             }
-            Err(_) => Ok(false),
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(DAEMON_READY_POLL_MS)));
     }
-    #[cfg(not(unix))]
-    {
-        let _ = socket;
-        Ok(false)
+    if status.is_none() {
+        let _ = launcher.kill();
+        let _ = launcher.wait();
     }
-}
-
-fn current_exe() -> Result<PathBuf, HashlineError> {
-    std::env::current_exe().map_err(HashlineError::Io)
+    None
 }
 
 #[cfg(test)]
@@ -870,10 +857,75 @@ mod tests {
             workspace: Some(".".into()),
             ttl_secs: ttl,
             daemon: DaemonMode::None,
-            port: None,
             json: true,
             stdin: false,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_readiness_changes_when_listener_closes() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("hl-session-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let responder = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            crate::commands::serve::handle_unix(stream).unwrap();
+        });
+        assert!(matches!(socket_state(&path), SocketState::Ready));
+
+        responder.join().unwrap();
+        assert!(matches!(socket_state(&path), SocketState::Startable));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_readiness_rejects_regular_files_and_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("hl-session-")
+            .tempdir()
+            .unwrap();
+        let plain = dir.path().join("file");
+        fs::write(&plain, b"keep me").unwrap();
+        let path = dir.path().join("sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let link = dir.path().join("link");
+        symlink(&path, &link).unwrap();
+
+        assert!(matches!(socket_state(&plain), SocketState::Unavailable));
+        assert!(matches!(socket_state(&link), SocketState::Unavailable));
+    }
+
+    #[test]
+    fn legacy_http_lease_keeps_lifecycle_data_without_its_url() {
+        let lease: SessionLease = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "workspace": ".",
+            "pid": 42,
+            "started_at_unix_secs": 100,
+            "last_seen_unix_secs": 200,
+            "ttl_secs": 60,
+            "daemon_url": "http://127.0.0.1:17300",
+        }))
+        .unwrap();
+
+        assert_eq!(lease.started_at_unix_secs, 100);
+        assert!(lease.is_expired_at(261));
+        assert!(lease.daemon_socket.is_none());
+        assert!(
+            serde_json::to_value(&lease)
+                .unwrap()
+                .get("daemon_url")
+                .is_none()
+        );
     }
 
     #[test]

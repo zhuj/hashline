@@ -2,7 +2,6 @@
 //!
 //! Library entrypoint for embedding hashline in another tool.
 
-#![doc(html_root_url = "https://docs.rs/hashline/0.6.0")]
 #![allow(clippy::needless_range_loop, clippy::ptr_arg, clippy::needless_return)]
 
 pub mod anchor;
@@ -26,7 +25,6 @@ pub mod recovery;
 pub mod snapshot_store;
 pub mod tokenizer;
 pub mod types;
-pub mod update;
 
 #[cfg(feature = "sha256-anchors")]
 pub mod sha256_window;

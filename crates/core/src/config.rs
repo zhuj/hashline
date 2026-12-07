@@ -6,10 +6,10 @@
 use std::path::PathBuf;
 
 /// Resolve the user's home directory for `~/.hashline/` state
-/// (daemon socket, logs, update-check cache).
+/// (daemon socket and logs).
 ///
 /// This is the single home-resolution strategy for the whole binary —
-/// previously `serve`, `main`, and `update` each picked different
+/// previously `serve` and `main` each picked different
 /// variables, so Git-Bash on Windows (`HOME` set, `USERPROFILE` also set)
 /// could split state across two directories.
 ///
@@ -35,8 +35,7 @@ pub fn hashline_home_dir() -> Option<PathBuf> {
 /// `false`, or any other value returns `false` — so `VAR=` and `VAR=0`
 /// do *not* enable the flag.
 ///
-/// Used for the boolean toggles `HASHLINE_NO_FALLBACK`,
-/// `HASHLINE_NO_UPDATE_CHECK`, and `HASHLINE_RETURN_ANCHORS`.
+/// Used for the boolean toggles `HASHLINE_NO_FALLBACK` and `HASHLINE_RETURN_ANCHORS`.
 pub fn env_flag(name: &str) -> bool {
     match std::env::var(name) {
         Ok(v) => matches!(

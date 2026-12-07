@@ -119,18 +119,13 @@ Errors (stderr, exit 1):
 ```text
 ERR KIND key=val...
 HINT <teaching hint>
-REPORT https://github.com/quangdang46/hashline/issues
 ```
 `KIND` values match the `--json` kind list above (`STALE_ANCHOR file= line= expected= actual=`,
 `EMPTY_PATCH reason=`, `HASH_NOT_FOUND hash= file=`, `AMBIGUOUS_HASH hash= count= lines= file=`,
 `INVALID_ANCHOR anchor=`, `BINARY_FILE`, `IO`, ...). Legacy `Error:`/`Hint:` text is the
 `--verbose` form; wrappers should accept both.
 
-The `REPORT` line is **optional and only present for errors that look like a hashline defect**
-(unexpected I/O kinds, serialization/parse failures, internal invariant breaches). Routine,
-user-actionable errors — stale anchors, missing files, bad anchors, rejected patches — omit it
-deliberately, so do not treat its absence as an error. It never appears on its own: an error has
-`HINT` (or is a bare `ERR KIND`), and `REPORT` follows.
+Error output has no `REPORT` line and no `report_url` field.
 - `0` — success, no-op patch, or `*** Abort`. stdout = data; stderr = diagnostics.
 - `1` — **any error**, including logical ones: stale anchor, empty patch, invalid anchor,
   ambiguous hash, infrastructure failure (I/O, invalid UTF-8, binary file).
@@ -145,10 +140,9 @@ Hint: re-read the file with `hashline read <file>`; ...
 
 ### `--json` errors
 ```json
-{ "kind": "STALE_ANCHOR", "error": "line 2 content changed ...", "hint": "...", "command": "patch", "report_url": null }
+{ "kind": "STALE_ANCHOR", "error": "line 2 content changed ...", "hint": "...", "command": "patch" }
 ```
-`report_url` is a string (the issues URL) only for errors that look like a hashline defect — the
-same set that emits the compact `REPORT` line — and `null` otherwise.
+There is no `report_url` field in CLI or MCP error output.
 `kind` values: `STALE_ANCHOR`, `STALE_FILE`, `NOOP_LOOP`, `EMPTY_PATCH`, `AMBIGUOUS_HASH`,
 `HASH_NOT_FOUND`, `INVALID_ANCHOR`, `BLOCK_UNRESOLVED`, `BINARY_FILE`, `INVALID_UTF8`,
 `FILE_NOT_FOUND`, `MISSING_SNAPSHOT_TAG`, `CANNOT_RECOVER`, `CLIPBOARD`, `IO`, `PATCH_FAILED`.
@@ -173,10 +167,10 @@ Prints a unified-diff-like snippet to stdout (`@@ -- ++ @@` + `-old`/`+new` line
 - `snapshots [file] [--json]` → lists retained snapshots, newest first; text `OK snapshots=<n>` (or `OK file=<p> snapshots=<n>`) + one `  <hash> <path> recorded_at=<ms>` row per snapshot; JSON `{snapshots:[{file, hash, recorded_at}]}`.
 - `snapshot-restore <file> <hash> [--from <hash>] [--lock] [--json]` → restores the file to the snapshot; text `OK <path>#<hash> restored=<hash>`; JSON `{file, hash, restored}`. Fails with `HASH_NOT_FOUND` when the snapshot does not exist for the file, and with `STALE_FILE` when the file changed outside the snapshot history (unless `--from` asserts the current file tag). The restored text keeps the file's newline style and BOM; the write is atomic with post-write verification.
 - MCP exposes all of the above as tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`). The MCP `patch` tool returns the full fresh anchor listing by default (pass `return_updated_anchors: false` to opt out; dry-run never returns it).
-- MCP transport: JSON-RPC 2.0 over stdio and Unix sockets (newline-delimited or `Content-Length` framed input; responses are newline-delimited) and HTTP.
+- MCP transport: JSON-RPC 2.0 over stdio and Unix sockets (newline-delimited or `Content-Length` framed input; responses are newline-delimited).
 - MCP resources: `resources/list` returns the files this server has seen as `hashline://file/<path>` resources (`{uri, name, description, mimeType: "text/plain"}`); `resources/read` with `{"uri": "hashline://file/<path>"}` returns `{contents: [{uri, mimeType: "text/plain", text}]}` where `text` is the same anchored `[path#HASH]` + `N:hhhh|content` listing as `read`. The path in the URI is percent-encoded (`#`, `?`, spaces, non-ASCII as `%XX`; `/` kept as separator). A malformed URI or a missing file is a JSON-RPC `-32602` error.
-- MCP roots: when the client declares the `roots` capability in `initialize` (`capabilities.roots`, optionally with `listChanged: true`), the server asks for the workspace roots with a server-initiated `roots/list` request (lazily, at the first `resources/list`; up to 5s, then it answers unscoped) and `resources/list` only advertises files under a known root; a `notifications/roots/list_changed` notification marks the cached roots stale so the next `resources/list` re-asks. Only `file://` root URIs are kept; anything else is dropped. Roots are advisory, not access control: tools and `resources/read` are not restricted by roots. Not available over HTTP (one request/response, no channel): roots are never fetched there and `resources/list` stays unscoped. The server does not advertise a roots capability in `initialize` — roots is a client capability.
-- MCP prompts, cancellation, progress: `prompts/list` returns three static prompts (`edit-with-anchors`, `multi-file-edit`, `find-and-patch`) that reference only the real tool names and the `N:hhhh` anchor format; `prompts/get` fills `{arg}` placeholders (missing required argument or unknown name is `-32602`). A client may cancel a request with a `notifications/cancelled` notification (`{"params": {"requestId": <id>}}`); a request cancelled before it starts answers `-32800` without executing, and a request cancelled mid-flight in the streaming patch write loop or a large `read`/`resources/read` aborts with `-32800` — the streaming patch write is atomic, so a cancelled patch leaves the file unchanged. NOT interruptible mid-flight: the load+hash pass before streaming, the MCP `patch` normal apply path, `search`, and `verify` (a cancel arriving while they run is answered only once they return, or before they start if queued). A `progressToken` supplied in a request's `params._meta` makes long `read`/`resources/read` operations and streaming patches emit `notifications/progress` (`{progressToken, progress, total}`) every 4096 lines plus a final `progress == total` tick; no token means no progress notifications, and progress is not available over HTTP (one response per request). `initialize` advertises `prompts: {}`; protocolVersion stays `2024-11-05`.
+- MCP roots: when the client declares the `roots` capability in `initialize` (`capabilities.roots`, optionally with `listChanged: true`), the server asks for the workspace roots with a server-initiated `roots/list` request (lazily, at the first `resources/list`; up to 5s, then it answers unscoped) and `resources/list` only advertises files under a known root; a `notifications/roots/list_changed` notification marks the cached roots stale so the next `resources/list` re-asks. Only `file://` root URIs are kept; anything else is dropped. Roots are advisory, not access control: tools and `resources/read` are not restricted by roots. The server does not advertise a roots capability in `initialize` — roots is a client capability.
+- MCP prompts, cancellation, progress: `prompts/list` returns three static prompts (`edit-with-anchors`, `multi-file-edit`, `find-and-patch`) that reference only the real tool names and the `N:hhhh` anchor format; `prompts/get` fills `{arg}` placeholders (missing required argument or unknown name is `-32602`). A client may cancel a request with a `notifications/cancelled` notification (`{"params": {"requestId": <id>}}`); a request cancelled before it starts answers `-32800` without executing, and a request cancelled mid-flight in the streaming patch write loop or a large `read`/`resources/read` aborts with `-32800` — the streaming patch write is atomic, so a cancelled patch leaves the file unchanged. NOT interruptible mid-flight: the load+hash pass before streaming, the MCP `patch` normal apply path, `search`, and `verify` (a cancel arriving while they run is answered only once they return, or before they start if queued). A `progressToken` supplied in a request's `params._meta` makes long `read`/`resources/read` operations and streaming patches emit `notifications/progress` (`{progressToken, progress, total}`) every 4096 lines plus a final `progress == total` tick; no token means no progress notifications. `initialize` advertises `prompts: {}`; protocolVersion stays `2024-11-05`.
 
 ---
 

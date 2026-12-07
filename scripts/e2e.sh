@@ -1297,7 +1297,7 @@ case_patch_dot_eq_range() {
 }
 
 # ═════════════════════════════════════════════════════════════════════
-# write/remove/rename edge cases + update
+# write/remove/rename edge cases + local-only CLI
 # ═════════════════════════════════════════════════════════════════════
 
 case_write_stdin_dash() {
@@ -1334,10 +1334,10 @@ case_rename_force_and_parents() {
     assert_file "rename parent dirs content" "$WORK/sub/dir/deep.txt" "z"
 }
 
-case_update_check_json() {
+case_update_rejected() {
     OUT=$("$HASHLINE" update --check --json 2>&1)
-    assert_exit "update --check --json exits 0" 0 $?
-    assert_contains "update json has status" "$OUT" '"status"'
+    assert_exit "update is not a command" 2 $?
+    assert_contains "error identifies the unsupported command" "$OUT" "unrecognized subcommand 'update'"
 }
 
 # ═════════════════════════════════════════════════════════════════════
@@ -1368,24 +1368,71 @@ case_serve_default_socket_routing() {
     # bd-4knw: no HASHLINE_SOCKET/HASHLINE_URL — a daemon at the default
     # ~/.hashline/daemon.sock is found automatically; a stale socket
     # file falls through to local execution.
-    # Short HOME under /tmp: the default socket path must stay well
-    # under the ~104-byte sun_path limit (macOS mktemp dirs are long).
+    # Keep the socket name short enough for macOS and clean up with the suite.
     local home
-    home=$(mktemp -d /tmp/hl-home.XXXXXX)
+    mkdir -m 700 "$ROOT/d" "$ROOT/d/h"
+    home=$(cd "$ROOT/d/h" && pwd -P)
     local sock="$home/.hashline/daemon.sock"
-    HOME="$home" "$HASHLINE" serve >"$WORK/serve-default.log" 2>&1 &
+    local bin="$HASHLINE"
+    case "$bin" in /*) ;; */*) bin="$PWD/$bin" ;; esac
+    (umask 000; cd "$WORK" && HOME="$home" exec "$bin" serve) >"$WORK/serve-default.log" 2>&1 &
     local pid=$!
     local i
-    for i in $(seq 1 150); do [ -S "$sock" ] && break; sleep 0.1; done
+    for i in $(seq 1 150); do
+        [ -S "$sock" ] && [ "$(LC_ALL=C ls -ld "$sock" | cut -c1-10)" = srw------- ] && break
+        sleep 0.1
+    done
     if [ ! -S "$sock" ]; then
         kill "$pid" 2>/dev/null
         echo "--- serve log ---" >&2; cat "$WORK/serve-default.log" >&2
         _fail "default serve socket never appeared"; return
     fi
+    assert_eq "private state dir despite umask 000" "drwx------" "$(LC_ALL=C ls -ld "$home/.hashline" | cut -c1-10)"
+    assert_eq "owner-only daemon socket" "srw-------" "$(LC_ALL=C ls -ld "$sock" | cut -c1-10)"
     mk s.txt "daemon"
     OUT=$(env -u HASHLINE_SOCKET -u HASHLINE_URL HOME="$home" "$HASHLINE" patch "$WORK/s.txt" "INS.TAIL:
 +via-default-daemon" 2>&1)
     local rc=$?
+
+    # A hook in one workspace must not redirect another workspace's edits.
+    mkdir "$WORK/client"
+    mk client/s.txt "client"
+    local -a client=(env -u HASHLINE_SOCKET -u HASHLINE_URL HOME="$home" "$bin")
+    OUT=$(cd "$WORK/client" && "${client[@]}" read s.txt 2>&1)
+    assert_contains "relative read uses caller's cwd" "$OUT" "client"
+    OUT=$(cd "$WORK/client" && "${client[@]}" patch s.txt $'INS.TAIL:\n+local' 2>&1)
+    assert_exit "cross-workspace patch" 0 $?
+    assert_file "relative patch edits caller's file" "$WORK/client/s.txt" $'client\nlocal'
+    OUT=$("${client[@]}" write "$WORK/input.txt" - <<<"from stdin" 2>&1)
+    assert_file "write reads caller's stdin" "$WORK/input.txt" "from stdin"
+    mk edits $'INS.TAIL:\n+from file'
+    OUT=$("${client[@]}" patch "$WORK/input.txt" "@$WORK/edits" 2>&1)
+    assert_exit "patch reads caller's input file" 0 $?
+    OUT=$("${client[@]}" patch "$WORK/input.txt" - <<<$'INS.TAIL:\n+last' 2>&1)
+    assert_exit "patch reads caller's stdin" 0 $?
+    assert_file "input content" "$WORK/input.txt" $'from stdin\nfrom file\nlast'
+    OUT=$("${client[@]}" patch "$WORK/input.txt" "MV moved.txt" 2>&1)
+    assert_exit "CLI-only patch operation stays local" 0 $?
+    assert_file "patch move destination" "$WORK/moved.txt" $'from stdin\nfrom file\nlast'
+    mk strict.txt $'one\ntwo'
+    OUT=$("${client[@]}" patch "$WORK/strict.txt" --strict 'DEL 1' 2>&1)
+    assert_exit "routed --strict rejects bare anchors" 1 $?
+    OUT=$(HASHLINE_STRICT=1 "${client[@]}" patch "$WORK/strict.txt" 'DEL 1' 2>&1)
+    assert_exit "routed HASHLINE_STRICT rejects bare anchors" 1 $?
+    assert_file "strict rejection preserves content" "$WORK/strict.txt" $'one\ntwo'
+
+    # Adopting the hook export must not bypass managed endpoint safeguards.
+    OUT=$(HASHLINE_SESSION_DIR="$WORK/leases" "${client[@]}" session start --id exported 2>&1)
+    assert_contains "session offers managed socket" "$OUT" "export HASHLINE_SOCKET='$sock'"
+    local -a exported=(env -u HASHLINE_URL HOME="$home" HASHLINE_SOCKET="$sock" "$bin")
+    OUT=$(cd "$WORK/client" && "${exported[@]}" patch s.txt $'INS.TAIL:\n+exported' 2>&1)
+    assert_file "exported socket preserves cwd" "$WORK/client/s.txt" $'client\nlocal\nexported'
+    OUT=$("${exported[@]}" write "$WORK/exported.txt" - <<<"caller bytes" 2>&1)
+    assert_file "exported socket preserves stdin" "$WORK/exported.txt" "caller bytes"
+    OUT=$(HASHLINE_NO_FALLBACK=1 "${exported[@]}" write "$WORK/blocked.txt" - <<<"no fallback" 2>&1)
+    assert_exit "strict export refuses unsafe routing" 1 $?
+    if [ -e "$WORK/blocked.txt" ]; then _fail "strict export unexpectedly wrote a file"; fi
+
     kill "$pid" 2>/dev/null
     for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
     kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
@@ -1395,9 +1442,81 @@ via-default-daemon"
     # Stale socket file (bound then closed, nobody listening): local.
     if command -v python3 >/dev/null 2>&1; then
         python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$sock" 2>/dev/null
+        [ -S "$sock" ] || { _fail "stale socket fixture missing"; return; }
         OUT=$(env -u HASHLINE_SOCKET -u HASHLINE_URL HOME="$home" "$HASHLINE" read "$WORK/s.txt" 2>&1)
         assert_exit "stale default socket read exits 0" 0 $?
         assert_contains "stale default socket falls through to local" "$OUT" "via-default-daemon"
+
+        # Session startup must recover this stale endpoint, not just return its path.
+        # A lexical HOME alias must not turn a managed launch into a custom one.
+        ln -s d "$ROOT/a"
+        local alias_home="$ROOT/a/h"
+        OUT=$(HOME="$alias_home" HASHLINE_SESSION_DIR="$WORK/leases" "$bin" session start --id recover --daemon socket --json 2>&1)
+        assert_exit "session start after stale socket" 0 $?
+        assert_contains "stale socket is replaced" "$OUT" '"daemon_started":true'
+        assert_contains "session exports resolved path" "$OUT" '"daemon_socket":"'"$sock"'"'
+        local endpoint
+        for endpoint in "$alias_home/.hashline/daemon.sock" "$sock"; do
+            OUT=$(HOME="$alias_home" HASHLINE_SOCKET="$endpoint" HASHLINE_NO_FALLBACK=1 "$bin" write "$WORK/blocked.txt" - <<<"stdin" 2>&1)
+            assert_exit "managed path refuses unsafe request: $endpoint" 1 $?
+        done
+        if [ -e "$WORK/blocked.txt" ]; then _fail "aliased socket bypassed input guard"; fi
+        OUT=$(HASHLINE_SESSION_DIR="$WORK/leases" "${client[@]}" session start --id recover --json 2>&1)
+        assert_contains "default refresh reuses the live daemon" "$OUT" '"daemon_started":false'
+        OUT=$(HASHLINE_SOCKET="$sock" HASHLINE_NO_FALLBACK=1 HOME="$home" "$bin" read "$WORK/s.txt" 2>&1)
+        assert_exit "strict read reaches replacement daemon" 0 $?
+        assert_contains "replacement daemon reads file" "$OUT" "via-default-daemon"
+        local daemon_pid
+        daemon_pid=$(cat "$home/.hashline/daemon.pid" 2>/dev/null)
+        if [[ $daemon_pid =~ ^[1-9][0-9]+$ ]]; then
+            if [ -r "/proc/$daemon_pid/cmdline" ]; then
+                OUT=$(tr '\0' ' ' < "/proc/$daemon_pid/cmdline")
+                assert_contains "managed launch has no custom endpoint" "$OUT" " serve --detach"
+            fi
+            kill "$daemon_pid" 2>/dev/null
+        else
+            _fail "replacement daemon did not record its pid"
+        fi
+    fi
+
+    # Canonicalization removes the final slash, not the space in the home name.
+    local sibling="$ROOT/name" physical="$ROOT/name " child_pid dir
+    mkdir -m 700 "$sibling" "$physical"
+    OUT=$(HOME="$physical/" HASHLINE_SESSION_DIR="$WORK/leases" "$bin" session start --id spaces --json 2>&1)
+    assert_contains "launch preserves trailing space" "$OUT" '"daemon_started":true'
+    if [ ! -S "$physical/.hashline/daemon.sock" ] || [ ! -s "$physical/.hashline/daemon.pid" ]; then
+        _fail "managed socket and pid must share the verified home"
+    fi
+    if [ -e "$sibling/.hashline" ]; then _fail "child wrote into trimmed sibling"; fi
+    for dir in "$physical" "$sibling"; do
+        child_pid=$(cat "$dir/.hashline/daemon.pid" 2>/dev/null)
+        if [[ $child_pid =~ ^[1-9][0-9]+$ ]]; then kill "$child_pid" 2>/dev/null; fi
+    done
+
+    # A public state directory cannot protect the socket while bind sets it up.
+    local shared="$ROOT/public"
+    mkdir -p "$shared/.hashline"
+    chmod 755 "$shared" "$shared/.hashline"
+    OUT=$(env HOME="$shared" HASHLINE_SESSION_DIR="$WORK/leases" "$bin" session start --id unsafe --json 2>&1)
+    assert_exit "unsafe endpoint still allows a lease" 0 $?
+    assert_not_contains "no unsafe socket export" "$OUT" "daemon_socket"
+    if [ -S "$shared/.hashline/daemon.sock" ]; then
+        _fail "daemon started under traversable state directory"
+        local unsafe_pid
+        unsafe_pid=$(cat "$shared/.hashline/daemon.pid" 2>/dev/null)
+        if [[ $unsafe_pid =~ ^[1-9][0-9]+$ ]]; then kill "$unsafe_pid" 2>/dev/null; fi
+    fi
+
+    mkdir -p "$ROOT/shared/h"
+    chmod 777 "$ROOT/shared"
+    chmod 700 "$ROOT/shared/h"
+    OUT=$(HOME="$ROOT/shared/h" HASHLINE_SESSION_DIR="$WORK/leases" "$bin" session start --id shared --json 2>&1)
+    assert_exit "lease under replaceable ancestor" 0 $?
+    assert_not_contains "no daemon under replaceable ancestor" "$OUT" "daemon_socket"
+    if [ -S "$ROOT/shared/h/.hashline/daemon.sock" ]; then
+        _fail "daemon started below writable non-sticky parent"
+        unsafe_pid=$(cat "$ROOT/shared/h/.hashline/daemon.pid" 2>/dev/null)
+        if [[ $unsafe_pid =~ ^[1-9][0-9]+$ ]]; then kill "$unsafe_pid" 2>/dev/null; fi
     fi
 }
 
@@ -1558,7 +1677,7 @@ case_mcp_bad_content_length() {
 }
 
 # Framing: a Content-Length past the 16 MiB frame limit is refused
-# with one -32700 (same cap as the HTTP transport) and the reader ends.
+# with one -32700 and the reader ends.
 case_mcp_content_length_too_large() {
     OUT=$(printf 'Content-Length: 16777217\r\n\r\n{}' | "$HASHLINE" mcp 2>/dev/null)
     assert_contains "MCP oversized Content-Length answers -32700" "$OUT" '"code":-32700'
@@ -1716,7 +1835,7 @@ t "write: stdin dash"                    case_write_stdin_dash
 t "write: /dev/full ENOSPC"              case_write_dev_full_enospc
 t "remove: directory refused"            case_remove_directory_refused
 t "rename: --force and parent dirs"      case_rename_force_and_parents
-t "update: --check --json"               case_update_check_json
+t "local-only: reject update"            case_update_rejected
 t "serve: unix socket roundtrip"         case_serve_unix_socket
 t "serve: default socket routing"        case_serve_default_socket_routing
 t "env: HASHLINE_RETURN_ANCHORS"         case_env_return_anchors

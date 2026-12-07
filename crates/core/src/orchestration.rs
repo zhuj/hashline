@@ -20,7 +20,6 @@ pub fn command_name(command: &Commands) -> &'static str {
         Commands::Mcp(_) => "mcp",
         Commands::Remove(_) => "remove",
         Commands::Rename(_) => "rename",
-        Commands::Update(_) => "update",
         Commands::Session(cmd) => match &cmd.command {
             crate::cli::SessionSubcommand::Start(_) => "session start",
             crate::cli::SessionSubcommand::Status(_) => "session status",
@@ -75,7 +74,6 @@ pub fn run_command<W: Write, E: Write>(
         Commands::Mcp(_) => unreachable!("mcp mode is handled before command dispatch"),
         Commands::Remove(cmd) => commands::remove::run(&mut context, cmd).map(|_| 0),
         Commands::Rename(cmd) => commands::rename::run(&mut context, cmd).map(|_| 0),
-        Commands::Update(cmd) => commands::update::run(&mut context, cmd).map(|_| 0),
         Commands::Session(cmd) => commands::session::run(&mut context, cmd).map(|_| 0),
         Commands::AgentInstructions(cmd) => {
             commands::agent_instructions::run(&mut context, cmd).map(|_| 0)

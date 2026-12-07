@@ -69,7 +69,6 @@ pub fn output_mode_for(command: &Commands) -> OutputMode {
         Commands::Guide(cmd) => flag_mode(cmd.json, false),
         Commands::Remove(cmd) => flag_mode(cmd.json, cmd.verbose),
         Commands::Rename(cmd) => flag_mode(cmd.json, cmd.verbose),
-        Commands::Update(cmd) => flag_mode(cmd.json, false),
         Commands::Session(cmd) => match &cmd.command {
             crate::cli::SessionSubcommand::Start(c) => flag_mode(c.json, false),
             crate::cli::SessionSubcommand::Status(c) => flag_mode(c.json, false),
@@ -97,7 +96,6 @@ pub fn json_pretty_for(command: &Commands) -> bool {
         | Commands::Write(_) => false,
         Commands::FindBlock(cmd) => cmd.pretty,
         Commands::Guide(_) | Commands::Remove(_) | Commands::Rename(_) => false,
-        Commands::Update(_) => false,
         Commands::Session(_) | Commands::AgentInstructions(_) | Commands::Hook(_) => false,
         Commands::Serve(_) | Commands::Mcp(_) => false,
     }
@@ -188,10 +186,8 @@ mod tests {
     fn serve_defaults_to_verbose() {
         let command = Commands::Serve(crate::cli::ServeCmd {
             socket: None,
-            http: None,
             detach: false,
             pid_file: None,
-            token: None,
         });
 
         assert_eq!(output_mode_for(&command), OutputMode::Verbose);

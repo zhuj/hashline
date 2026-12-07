@@ -231,20 +231,19 @@ pub fn run<W: Write, E: Write>(
 
 ──────────────────────  DAEMON MODE  ──────────────────────────
 
-  # Start daemon (HTTP default port, or Unix socket with no flag):
-  hashline serve --http 17300
+  # Start daemon (Unix only):
   hashline serve
 
-  # Routing is automatic once a daemon is running at the default
-  # socket (~/.hashline/daemon.sock) or 127.0.0.1:17300 — no env
-  # vars to export. With no daemon, commands run locally.
-  hashline read src/file
+  # The default socket (~/.hashline/daemon.sock) requires a matching local build.
+  # Relative paths, stdin and @file use the caller, even with a session export.
+  # An explicit socket with HASHLINE_NO_FALLBACK=1 rejects these fallbacks.
+  hashline read "$PWD/src/file"
 
-  # HASHLINE_SOCKET / HASHLINE_URL only override the endpoint:
-  HASHLINE_URL=http://127.0.0.1:9999 hashline read src/file
+  # Override the socket path:
+  HASHLINE_SOCKET=~/.hashline/custom.sock hashline read "$PWD/src/file"
 
   # Detach to background:
-  hashline serve --http 17300 --detach
+  hashline serve --detach
 
 ────────────────────────  MCP MODE  ──────────────────────────
 
@@ -269,8 +268,7 @@ pub fn run<W: Write, E: Write>(
   for the workspace roots (roots/list, lazily at the first
   resources/list) and resources/list only advertises files under those
   roots; tools and resources/read are not restricted by roots (roots
-  are advisory, not access control), and roots are never fetched over
-  HTTP.
+  are advisory, not access control).
 
   It also exposes prompts (prompts/list + prompts/get): three static
   prompts (edit-with-anchors, multi-file-edit, find-and-patch) that
@@ -279,7 +277,7 @@ pub fn run<W: Write, E: Write>(
   patch or large read cancelled mid-flight aborts (-32800) and a
   cancelled patch leaves the file unchanged (atomic write). Supply a
   progressToken in params._meta to get notifications/progress for
-  long reads and streaming patches (not over HTTP).
+  long reads and streaming patches.
 
   Configure in claude_desktop_config.json / .cursor/mcp.json:
     {
@@ -293,6 +291,8 @@ pub fn run<W: Write, E: Write>(
   hashline session start|status|release|gc [--json]
     Agent session leases (~/.hashline/sessions/<id>.json) for the
     shared daemon cache: shared cache, isolated session state.
+    `start` defaults to a Unix socket on Unix and lease only elsewhere.
+    Use `--daemon none` to skip daemon startup.
     `start --stdin` reads hook JSON (session_id, cwd) and never
     fails the host agent; leases expire by TTL and `gc` reaps them.
 
@@ -310,19 +310,6 @@ pub fn run<W: Write, E: Write>(
     prompt-injection hooks into Claude Code, Codex, and Gemini
     configs. Idempotent; user config preserved; the installers
     run `hook install` on setup and `hook uninstall` on removal.
-
-──────────────────────  SELF-UPDATE  ──────────────────────────
-
-  hashline update --check          Only check for a newer release
-  hashline update                  Download + install the latest release
-  hashline update --version 0.9.16 Install a specific version
-  hashline update --json           Structured JSON output
-
-  • Assets come from GitHub Releases and are SHA-256 verified before
-    the binary is replaced atomically.
-  • Once a day, interactive commands print a one-line notice to stderr
-    when a newer release exists. Set HASHLINE_NO_UPDATE_CHECK=1 to
-    disable the notice.
 
 ───────────────────────  EXAMPLES  ───────────────────────────
 

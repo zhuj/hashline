@@ -381,9 +381,6 @@ fn err_output(error: &HashlineError) -> ToolOutput {
     if let Some(hint) = error.hint() {
         text.push_str(&format!("\nhint: {hint}"));
     }
-    if let Some(url) = error.report_url() {
-        text.push_str(&format!("\nreport: {url}"));
-    }
     let mut structured = serde_json::json!({
         "success": false,
         "kind": error.kind(),
@@ -397,9 +394,6 @@ fn err_output(error: &HashlineError) -> ToolOutput {
     }
     if let Some(details) = crate::output::error_details(error) {
         structured["details"] = details;
-    }
-    if let Some(url) = error.report_url() {
-        structured["report_url"] = Value::String(url.to_string());
     }
     ToolOutput {
         text,
@@ -1463,7 +1457,7 @@ fn parse_resource_uri(uri: &str) -> Result<String, JsonRpcError> {
 /// When the client declared the roots capability and the server has
 /// learned the roots (issue #133), only files under a known root are
 /// advertised; a known-empty root list advertises nothing. When roots
-/// are unknown — no capability, a failed or timed-out fetch, or HTTP —
+/// are unknown (no capability, failed or timed-out fetch),
 /// the listing is unscoped, exactly as before this feature.
 fn resource_list(session: &mut Session) -> Value {
     ensure_roots(session);
@@ -1759,15 +1753,13 @@ pub(crate) enum Incoming {
 }
 
 /// Largest `Content-Length` frame the stdio/Unix-socket transports
-/// accept, in bytes — the same 16 MiB the HTTP transport allows
-/// (`HTTP_MAX_BODY_BYTES` in `serve.rs`). A larger frame is refused
+/// accept, in bytes. A larger frame is refused
 /// with a -32700 parse error and the reader ends: the server never
 /// allocates an unbounded buffer for a corrupt length.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Largest header block a `Content-Length` frame may carry, in bytes —
-/// the same 64 KiB the HTTP transport allows (`HTTP_MAX_HEADER_BYTES`
-/// in `serve.rs`). A header block past this is refused the same way.
+/// Largest header block a `Content-Length` frame may carry, in bytes.
+/// A header block past this is refused the same way.
 const MAX_FRAME_HEADER_BYTES: usize = 64 * 1024;
 
 /// What one read from a JSON-RPC stream produced. The reader must know
@@ -2067,9 +2059,7 @@ pub(crate) fn response_line(response: &JsonRpcResponse) -> String {
 // executor waits for the matching response with a bounded timeout. A
 // client that declared roots support but never answers cannot stall the
 // session: the fetch fails, `resources/list` answers unscoped, and a
-// later `list_changed` notification re-enables a retry. There is no
-// channel over HTTP (one request/response, fresh session per request),
-// so roots are never fetched there.
+// later `list_changed` notification re-enables a retry.
 
 /// One workspace root the client declared: a `file://` URI resolved to
 /// a filesystem path (canonicalized when possible; the raw path
@@ -2102,8 +2092,7 @@ pub(crate) struct RootsReader {
 }
 
 /// Transport handles for the server-initiated `roots/list` round-trip.
-/// Owned by one session; absent (via `Session::new`) on transports
-/// without a channel (HTTP).
+/// Owned by one session; absent until the transport attaches a channel.
 struct RootsChannel {
     /// Writer sender: the `roots/list` request goes out on this channel.
     out_tx: mpsc::Sender<String>,
@@ -2273,7 +2262,7 @@ pub struct Session {
     /// retry until a list_changed notification arrives.
     roots_fetch_failed: bool,
     /// Channel for the server-initiated `roots/list` round-trip; `None`
-    /// on transports without one (HTTP) and in tests.
+    /// before a transport is attached and in standalone tests.
     roots_channel: Option<RootsChannel>,
 }
 
@@ -2295,7 +2284,7 @@ impl Session {
     }
 
     /// Attach the transport channel for the server-initiated `roots/list`
-    /// round-trip (stdio and Unix socket transports; not HTTP). The
+    /// round-trip (stdio and Unix socket transports). The
     /// reader thread gets the matching `RootsReader` separately.
     pub(crate) fn attach_roots(
         &mut self,
@@ -2354,7 +2343,10 @@ pub fn handle_request(request: &JsonRpcRequest, session: &mut Session) -> JsonRp
             session.roots_fetch_failed = false;
             let info = serde_json::json!({
                 "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+                "capabilities": {
+                    "tools": {}, "resources": {}, "prompts": {},
+                    "experimental": {"hashline.local": {}}
+                },
                 "serverInfo": {
                     "name": "hashline",
                     "version": env!("CARGO_PKG_VERSION")
@@ -2621,6 +2613,26 @@ mod tests {
             "success must not be flagged: {ok}"
         );
         assert!(ok["structuredContent"].is_object(), "{ok}");
+    }
+
+    #[test]
+    fn formerly_reportable_error_has_no_mcp_report_output() {
+        let out = err_output(&HashlineError::CannotRecover {
+            path: "broken.txt".into(),
+        });
+        assert!(
+            !out.text.contains("REPORT")
+                && !out.text.contains("report:")
+                && !out.text.contains("report_url"),
+            "{}",
+            out.text
+        );
+        let structured = out.structured.expect("structured error payload");
+        assert!(structured.get("report_url").is_none(), "{structured}");
+        assert!(
+            !structured.to_string().contains("report_url"),
+            "{structured}"
+        );
     }
 
     #[test]

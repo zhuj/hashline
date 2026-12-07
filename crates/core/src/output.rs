@@ -92,10 +92,6 @@ struct ErrorPayload<'a> {
     /// so agents can key on data instead of parsing the prose `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<serde_json::Value>,
-    /// Bug-report URL, present only for errors that suggest a hashline defect
-    /// (see [`HashlineError::report_url`]). Absent for routine errors.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    report_url: Option<&'a str>,
 }
 
 /// Extract the structured fields of common [`HashlineError`] variants into a
@@ -152,7 +148,6 @@ pub(crate) fn error_details(error: &HashlineError) -> Option<serde_json::Value> 
         HashlineError::PatchFailed { op_index, reason } => {
             json!({"op_index": op_index, "reason": reason})
         }
-        HashlineError::UpdateFailed { message } => json!({"reason": message}),
         HashlineError::ClipboardMissingRegister { register } => {
             json!({"register": register})
         }
@@ -262,17 +257,11 @@ pub fn write_error<W: Write, E: Write>(
                 // The reason was already printed as a `warning:` line above
                 // the error, so it is not repeated here.
                 HashlineError::PatchRejected { .. } => {}
-                HashlineError::UpdateFailed { message } => {
-                    write!(ctx.stderr(), " reason={}", message)?;
-                }
                 _ => {}
             }
             writeln!(ctx.stderr())?;
             if let Some(hint) = error.hint() {
                 writeln!(ctx.stderr(), "HINT {}", hint)?;
-            }
-            if let Some(url) = error.report_url() {
-                writeln!(ctx.stderr(), "REPORT {}", url)?;
             }
             Ok(())
         }
@@ -280,9 +269,6 @@ pub fn write_error<W: Write, E: Write>(
             writeln!(ctx.stderr(), "Error: {error}")?;
             if let Some(hint) = error.hint() {
                 writeln!(ctx.stderr(), "Hint: {hint}")?;
-            }
-            if let Some(url) = error.report_url() {
-                writeln!(ctx.stderr(), "If this looks like a bug, report it at {url}")?;
             }
             Ok(())
         }
@@ -293,7 +279,6 @@ pub fn write_error<W: Write, E: Write>(
                 hint: error.hint(),
                 command: error.command(),
                 details: error_details(error),
-                report_url: error.report_url(),
             };
             let style = if matches!(ctx.output_mode(), OutputMode::Json) && ctx.json_pretty() {
                 JsonStyle::Pretty
@@ -309,7 +294,7 @@ pub fn write_error<W: Write, E: Write>(
 mod tests {
     use super::write_error;
     use crate::context::{CommandContext, OutputMode};
-    use crate::error::{HashlineError, ISSUES_URL};
+    use crate::error::HashlineError;
 
     /// Render `error` in `mode` and return stderr as a string.
     fn render(error: &HashlineError, mode: OutputMode) -> String {
@@ -333,34 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_error_carries_report_url_in_every_mode() {
-        let error = HashlineError::CannotRecover {
-            path: "broken.txt".into(),
-        };
-
-        let compact = render(&error, OutputMode::Compact);
-        assert!(
-            compact.contains(&format!("REPORT {ISSUES_URL}")),
-            "{compact}"
-        );
-
-        let verbose = render(&error, OutputMode::Verbose);
-        assert!(
-            verbose.contains(&format!(
-                "If this looks like a bug, report it at {ISSUES_URL}"
-            )),
-            "{verbose}"
-        );
-
-        let json = render(&error, OutputMode::Json);
-        assert!(
-            json.contains(&format!("\"report_url\":\"{ISSUES_URL}\"")),
-            "{json}"
-        );
-    }
-
-    #[test]
-    fn routine_error_omits_report_url_in_every_mode() {
+    fn routine_error_has_no_report_output_in_every_mode() {
         let error = routine_error();
 
         for mode in [
@@ -371,8 +329,32 @@ mod tests {
         ] {
             let rendered = render(&error, mode);
             assert!(
-                !rendered.contains(ISSUES_URL),
-                "routine error should not mention the issue tracker in {mode:?}: {rendered}"
+                !rendered.contains("REPORT")
+                    && !rendered.contains("report it at")
+                    && !rendered.contains("report_url"),
+                "routine error should not mention reporting in {mode:?}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn formerly_reportable_error_has_no_report_output_in_every_mode() {
+        let error = HashlineError::CannotRecover {
+            path: "broken.txt".into(),
+        };
+
+        for mode in [
+            OutputMode::Compact,
+            OutputMode::Verbose,
+            OutputMode::Json,
+            OutputMode::Ndjson,
+        ] {
+            let rendered = render(&error, mode);
+            assert!(
+                !rendered.contains("REPORT")
+                    && !rendered.contains("report it at")
+                    && !rendered.contains("report_url"),
+                "formerly reportable error must not mention reporting in {mode:?}: {rendered}"
             );
         }
     }

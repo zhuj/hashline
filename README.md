@@ -19,7 +19,7 @@ Every line gets a stable xxh32 hash (`42:a3f9`). Patch by anchor, not by fragile
 <div align="center">
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/quangdang46/hashline/main/install.sh?$(date +%s)" | bash
+cargo install --locked --path crates/core
 ```
 
 </div>
@@ -47,7 +47,7 @@ hashline patch src/auth.js 'SWAP 2:b2c4:
 hashline patch src/auth.js 'DEL 3' --dry-run
 ```
 
-**Prompts, cancellation, progress** — `prompts/list` + `prompts/get` offer three agent prompts (`edit-with-anchors`, `multi-file-edit`, `find-and-patch`) that walk through read → patch with `N:hhhh` anchors. A client can cancel a request with a `notifications/cancelled` notification; a request cancelled before it starts answers `-32800` without executing, and a streaming patch or large read cancelled mid-flight aborts with `-32800` (the patch write is atomic, so a cancelled patch leaves the file unchanged — the load+hash pass, the normal patch apply path, `search`, and `verify` are not interruptible mid-flight). Supplying a `progressToken` in a request's `params._meta` makes long reads and streaming patches emit `notifications/progress` every 4096 lines; no token means no progress, and progress is not available over HTTP. **Roots** — when the client declares the `roots` capability in `initialize`, the server asks for the workspace roots (`roots/list`, lazily at the first `resources/list`) and `resources/list` only advertises files under a known root; a `notifications/roots/list_changed` notification makes the next `resources/list` re-ask. Roots are advisory, not access control: tools and `resources/read` are not restricted by roots, and roots are never fetched over HTTP.
+**Prompts, cancellation, progress** — `prompts/list` + `prompts/get` offer three agent prompts (`edit-with-anchors`, `multi-file-edit`, `find-and-patch`) that walk through read → patch with `N:hhhh` anchors. A client can cancel a request with a `notifications/cancelled` notification; a request cancelled before it starts answers `-32800` without executing, and a streaming patch or large read cancelled mid-flight aborts with `-32800` (the patch write is atomic, so a cancelled patch leaves the file unchanged — the load+hash pass, the normal patch apply path, `search`, and `verify` are not interruptible mid-flight). Supplying a `progressToken` in a request's `params._meta` makes long reads and streaming patches emit `notifications/progress` every 4096 lines; no token means no progress. **Roots** — when the client declares the `roots` capability in `initialize`, the server asks for the workspace roots (`roots/list`, lazily at the first `resources/list`) and `resources/list` only advertises files under a known root; a `notifications/roots/list_changed` notification makes the next `resources/list` re-ask. Roots are advisory, not access control: tools and `resources/read` are not restricted by roots.
 
 **Output architecture** — agent-first, token-minimal by default:
 
@@ -60,7 +60,6 @@ hashline patch src/auth.js 'DEL 3' --dry-run
 **Output conventions**
 - stdout = data only (file content, patch result, JSON)
 - stderr = diagnostics, warnings (`ERR KIND key=val` + `HINT ...` in compact mode)
-- unexpected errors add `REPORT https://github.com/quangdang46/hashline/issues` — routine errors (stale anchor, missing file) deliberately don't
 - exit 0 = success, exit 1 = any failure (stale-read rejection, rejected patch, missing file, …)
 
 ---
@@ -86,7 +85,7 @@ AI coding agents (`str_replace`, `sed`, bespoke edit LLM tools) routinely botch 
 | **Crash-safe writes** | `--safe` = atomic temp file + fsync (default is a fast direct write; the streaming patch fast-path always writes atomically, even without `--safe`) |
 | **Multi-op patches** | Several SWAP/DEL/INS in one pass via stdin pipe |
 | **MCP server** | 8-tool stdio MCP + file resources for Claude Code, Codex, Cursor, and friends |
-| **Daemon mode** | Background JSON-RPC over Unix socket or HTTP |
+| **Daemon mode** | Background JSON-RPC over a Unix socket (Unix only) |
 | **Dry-run preview** | `--dry-run` shows diff before applying |
 
 ### How hashline Compares
@@ -162,6 +161,8 @@ hashline is developed based on the idea of hash-anchored line editing. Thanks to
 
 ## Installation
 
+Build this branch with `cargo install --locked --path crates/core` for the local-only runtime. The upstream installers below download the standard release, which does not have this restriction.
+
 ```bash
 # macOS / Linux — curl pipe
 curl -fsSL "https://raw.githubusercontent.com/quangdang46/hashline/main/install.sh?$(date +%s)" | bash
@@ -175,9 +176,20 @@ cargo install --path crates/core
 
 The installers auto-detect your platform, fetch the matching binary from GitHub Releases, and install to `~/.local/bin/hashline`. The `.sha256` checksum is verified **when the checksum file downloads successfully** — verification is conditional on that fetch, not guaranteed. They also auto-detect supported MCP hosts (claude-code, codex, cursor, windsurf, vscode, gemini, opencode, amp, droid) and upsert a `hashline` MCP server entry for each.
 
-An **update-available notice does not install anything**. `hashline update --check` only checks; `hashline update` downloads and installs a release, verifying the candidate's version and the installed executable's bytes and version before reporting success. Release archive checksums are verified when published.
+The hashline binary uses no IP networking at all: no TCP, HTTP, DNS, or
+external-service requests. Local IPC is limited to the Unix-socket daemon and
+MCP over stdio. This guarantee covers the binary's own networking; files on
+network-backed filesystems, peer machines, and consuming hosts are part of
+the caller's environment, not binary networking. There is no self-update or
+update check; to upgrade, rebuild from local source or reinstall from a local
+copy of the binary.
 
-Self-update replaces **only the invoked executable** (`current_exe`), whose exact path is reported; it does not update other PATH copies or edit MCP configuration. Restart/reconnect already-running MCP sessions to load the updated binary, and update other installations separately using their explicit executable paths. Interactive commands check for a notice at most once a day; disable notices with `HASHLINE_NO_UPDATE_CHECK=1`.
+Breaking change: the `hashline::update` module, `HashlineError::UpdateFailed`,
+and the CLI `update` command/types were removed. The HTTP daemon surface was
+also removed: `ServeCmd.http`/`ServeCmd.token`,
+`commands::serve::{http_token_path, read_http_token, resolve_http_token}`,
+`ISSUES_URL`, `HashlineError::report_url`, and the `REPORT`/`report_url`
+fields in CLI/MCP error output are gone.
 
 ---
 
@@ -274,9 +286,8 @@ EOF
 | `remove` | Delete a file | |
 | `rename` | Rename (move) a file (`--force` overwrites destination) | |
 | `guide` | Interactive user guide — always matches your binary | built-in |
-| `serve` | daemon over Unix socket or HTTP | `hashline guide` → _Daemon Mode_ |
+| `serve` | daemon over a Unix socket (Unix only) | `hashline guide` → _Daemon Mode_ |
 | `mcp` | MCP stdio server (8 tools + file resources + prompts, cancellation, progress, roots) | `hashline guide` → _MCP Mode_ |
-| `update` | Self-update the binary from GitHub Releases (SHA-256 verified) | `hashline update --check` |
 | `session` | `start` / `status` / `release` / `gc` — agent session leases for the shared daemon cache (`--stdin` reads hook JSON; always exits 0 in that mode) | _Session lifecycle & agent hooks_ below |
 | `agent-instructions` | Print the instruction for prompt hooks (`--format plain\|claude\|gemini\|droid`); prefetches anchored listings for files the prompt names | _Session lifecycle & agent hooks_ below |
 | `hook` | `detect` / `install` / `status` / `uninstall` — installs/uninstalls the managed SessionStart/SessionEnd + prompt-injection hooks into Claude Code, Codex, and Gemini configs (idempotent; user config preserved; `--agent claude-code\|codex\|gemini`, `--home DIR`, `--json`) | _Session lifecycle & agent hooks_ below |
@@ -288,7 +299,7 @@ EOF
 One-shot CLI calls cannot keep an in-memory cache, but a long-lived daemon (`hashline serve`) can: every routed call reuses its process-global file-content cache (validated by a `stat` fingerprint on each hit; patches still re-compare on-disk bytes before writing). `hashline session` adds an agent-aware lifecycle on top, so the daemon is shared per machine while each coding-agent session keeps its **own** lease — shared cache, isolated session state.
 
 ```bash
-hashline session start   [--id ID] [--workspace DIR] [--daemon http|socket|none] [--port 17300] [--ttl-secs 21600] [--stdin] [--json]
+hashline session start   [--id ID] [--workspace DIR] [--daemon socket|none] [--ttl-secs 21600] [--stdin] [--json]
 hashline session status  [--json]     # live leases + expired ones pending gc
 hashline session release [--id ID] [--stdin] [--json]   # idempotent
 hashline session gc      [--json]     # drop expired leases (also run by every `start`)
@@ -298,8 +309,12 @@ hashline session gc      [--json]     # drop expired leases (also run by every `
 - **Crash-safe**: `SessionEnd` is advisory, so each lease has a TTL (default 6h, min 60s) measured from the last refresh; `gc` and every `start` reap expired leases.
 - **`--stdin`**: reads the hook JSON (`session_id`, `cwd`) that Claude Code and Codex pass on stdin; `GEMINI_SESSION_ID` is honored too. In this mode a failure never breaks the host agent.
 - **Never a source of truth**: the filesystem is. A stale lease can only cost cache hits, never apply an edit against the wrong content. Worktrees do not share entries (cache keys are canonical absolute paths).
-- Leases live in `~/.hashline/sessions/` (override: `HASHLINE_SESSION_DIR`). `--daemon http` (default) starts `hashline serve --http` if the port is not already answering; use `--daemon none` for lease-only.
-- **Routing is automatic**: once a daemon is running at the default socket (`~/.hashline/daemon.sock`, when the file exists) or the default HTTP port (`127.0.0.1:17300`), later one-shot CLI calls (`read`, `patch`, …) route through it with no env vars to export — hooks cannot export into later processes, so nothing needs configuring. `HASHLINE_SOCKET` / `HASHLINE_URL` remain as overrides for non-default endpoints (setting either disables default discovery). If no daemon is running — or the default socket file is stale — commands simply run locally, unchanged.
+- Leases live in `~/.hashline/sessions/` (override: `HASHLINE_SESSION_DIR`). On Unix, `session start` defaults to `--daemon socket` and starts `hashline serve` when the socket is absent or stale. Use `--daemon none` for a lease only. This is the only mode on non-Unix platforms.
+- Automatic startup and discovery require an absolute home path with trusted ancestors. The home and `.hashline` directories must be real, user-owned directories, neither writable by others. At least one must be private (mode `0700`). New `.hashline` directories are private. Sessions can still register leases when the socket is unavailable.
+- Eligible CLI calls discover `~/.hashline/daemon.sock` automatically. Before sending file operations, the client checks for a matching local-only version. If an older daemon is running, commands fall back to local execution. Stop the old daemon before starting a new one.
+- The same checks apply when using the session’s `HASHLINE_SOCKET` export. Relative or non-UTF-8 paths, `patch` file operations (`REM`/`MV`), `@file` patches and stdin inputs stay local. With an explicit socket and `HASHLINE_NO_FALLBACK=1`, these requests fail instead of falling back.
+- A custom `HASHLINE_SOCKET` path selects a trusted daemon directly, without the compatibility check. Use absolute paths, literal inputs and the dedicated `remove` and `rename` commands with custom sockets.
+- Remove any legacy `HASHLINE_URL` setting. A nonempty value disables automatic discovery but is never contacted. Without an explicit socket, routable commands run locally unless `HASHLINE_NO_FALLBACK=1`, in which case they fail before execution.
 
 Claude Code / Codex (`~/.claude/settings.json`, `.codex/hooks.json`):
 
@@ -405,7 +420,7 @@ INS.POST 2:
 
 **Does `hashline` work with Claude Code's built-in tools?** Yes — `hashline mcp` exposes a stdio MCP server (newline-delimited or `Content-Length` framed input; responses are newline-delimited) with 8 tools (`read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`) and file resources (`hashline://file/<path>` URIs via `resources/list` + `resources/read`) that any MCP-capable agent can call, plus `prompts/list` + `prompts/get`, request cancellation (`notifications/cancelled`), progress notifications for long operations, and roots support (`roots/list`, scoping `resources/list` to the client's workspace roots). The install script auto-configures it.
 
-**Can I use `hashline` as a daemon?** Yes — `hashline serve` runs a background daemon that accepts JSON-RPC over Unix socket (default: `~/.hashline/daemon.sock`) or HTTP (`--http 17300`). CLI calls route through a daemon at those defaults automatically; set `HASHLINE_SOCKET` / `HASHLINE_URL` only to point at a non-default endpoint.
+**Can I use `hashline` as a daemon?** On Unix, `hashline serve` accepts JSON-RPC over a Unix socket. CLI calls discover the default socket (`~/.hashline/daemon.sock`) automatically. Set `HASHLINE_SOCKET` to select another path. On non-Unix platforms, `serve` is unavailable.
 
 **Is it fast?** Yes — measured on `hashline 0.9.23` (Windows, release build): startup ~8 ms, `read` of a 500k-line file ~170 ms, single-line `patch` ~400 ms, `patch --dry-run` on 500k lines ~355 ms with bounded memory (no diff blowup). Full numbers and reproduction steps: `bench-results/bench-2026-11-09.md` via `scripts/bench-features.sh`. These are pre-#134 baseline numbers (v0.9.23, Nov 2026) — the windowed-hashing, load, and streaming patch fast-paths landed since then change patch timings, and no fresh benchmark has been published yet. Anchor resolution itself is microseconds — file I/O dominates at scale, not hashing.
 

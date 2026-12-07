@@ -28,7 +28,6 @@ pub enum Commands {
     Mcp(McpCmd),
     Remove(RemoveCmd),
     Rename(RenameCmd),
-    Update(UpdateCmd),
     Session(SessionCmd),
     /// Emit the Hashline instruction for agent hooks (UserPromptSubmit/BeforeAgent),
     /// prefetched with anchored listings for files the prompt names.
@@ -108,7 +107,7 @@ pub struct SessionCmd {
 
 #[derive(Clone, Debug, Deserialize, Serialize, Subcommand)]
 pub enum SessionSubcommand {
-    /// Register (or refresh) a session lease and ensure the shared daemon.
+    /// Register (or refresh) a session lease and optionally ensure a shared daemon.
     Start(SessionStartCmd),
     /// List live session leases (and expired ones pending gc).
     Status(SessionStatusCmd),
@@ -121,20 +120,19 @@ pub enum SessionSubcommand {
 /// How `session start` brings up the shared daemon.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, ValueEnum)]
 pub enum DaemonMode {
-    /// Shared HTTP daemon on `--port` (default 17300). Works everywhere.
+    /// Shared Unix-socket daemon.
+    #[cfg(unix)]
     #[default]
-    #[value(name = "http")]
-    Http,
-    /// Shared Unix-socket daemon. Unix only.
     #[value(name = "socket")]
     Socket,
     /// Lease only; do not start or probe a daemon.
+    #[cfg_attr(not(unix), default)]
     #[value(name = "none")]
     None,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
-#[command(about = "Register or refresh a session lease and ensure the shared daemon is up")]
+#[command(about = "Register or refresh a session lease and optionally ensure a shared daemon")]
 pub struct SessionStartCmd {
     /// Session id. Defaults to `HASHLINE_SESSION_ID`, then
     /// `GEMINI_SESSION_ID`, then a minted `hashline-<pid>-<time>`.
@@ -147,15 +145,12 @@ pub struct SessionStartCmd {
     #[arg(long, default_value_t = 6 * 60 * 60)]
     #[serde(default)]
     pub ttl_secs: u64,
-    /// Which shared daemon to ensure (default http).
-    #[arg(long, value_enum, default_value_t = DaemonMode::Http)]
+    /// Which shared daemon to ensure. Defaults to socket on Unix and none elsewhere.
+    #[arg(long, value_enum, default_value_t = DaemonMode::default())]
     #[serde(default)]
     pub daemon: DaemonMode,
-    /// HTTP port for `--daemon http` (default 17300).
-    #[arg(long)]
-    pub port: Option<u16>,
     /// Read hook JSON from stdin (Claude/Codex/Gemini) to get `session_id`/`cwd`.
-    /// Best-effort: on parse error this command exits 0 and prints nothing.
+    /// Best-effort: empty or invalid input is ignored.
     #[arg(long)]
     #[serde(default)]
     pub stdin: bool,
@@ -367,21 +362,14 @@ pub struct GuideCmd {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
-#[command(about = "Run as a daemon over Unix socket or HTTP")]
+#[command(about = "Run as a daemon over a Unix socket")]
 pub struct ServeCmd {
     #[arg(long)]
     pub socket: Option<PathBuf>,
     #[arg(long)]
-    pub http: Option<u16>,
-    #[arg(long)]
     pub detach: bool,
     #[arg(long)]
     pub pid_file: Option<PathBuf>,
-    /// Bearer token required on `serve --http` requests. When omitted the
-    /// `HASHLINE_TOKEN` env var is used, then the persisted token at
-    /// `~/.hashline/http.token` (generated once on first HTTP serve).
-    #[arg(long)]
-    pub token: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Parser)]
@@ -411,19 +399,45 @@ pub struct RenameCmd {
     pub force: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Parser)]
-#[command(about = "Check for a new release and update the hashline binary")]
-pub struct UpdateCmd {
-    #[arg(
-        long,
-        help = "Only check whether an update is available; do not install"
-    )]
-    pub check: bool,
-    #[arg(
-        long,
-        help = "Install a specific release version (e.g. 0.9.16) instead of the latest"
-    )]
-    pub version: Option<String>,
-    #[arg(long)]
-    pub json: bool,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_start_defaults_to_platform_daemon() {
+        let cli = Cli::try_parse_from(["hashline", "session", "start", "--stdin"]).unwrap();
+        let Commands::Session(SessionCmd {
+            command: SessionSubcommand::Start(start),
+        }) = cli.command
+        else {
+            panic!("expected session start");
+        };
+        #[cfg(unix)]
+        assert_eq!(start.daemon, DaemonMode::Socket);
+        #[cfg(not(unix))]
+        assert_eq!(start.daemon, DaemonMode::None);
+    }
+
+    #[test]
+    fn session_start_accepts_lease_only_mode() {
+        let cli =
+            Cli::try_parse_from(["hashline", "session", "start", "--daemon", "none"]).unwrap();
+        let Commands::Session(SessionCmd {
+            command: SessionSubcommand::Start(start),
+        }) = cli.command
+        else {
+            panic!("expected session start");
+        };
+        assert_eq!(start.daemon, DaemonMode::None);
+    }
+
+    #[test]
+    fn session_start_rejects_http_daemon() {
+        assert!(Cli::try_parse_from(["hashline", "session", "start", "--daemon", "http"]).is_err());
+    }
+
+    #[test]
+    fn session_start_rejects_port() {
+        assert!(Cli::try_parse_from(["hashline", "session", "start", "--port", "17300"]).is_err());
+    }
 }

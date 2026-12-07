@@ -90,9 +90,8 @@ hashline rename old.txt new.txt
 | `hashline remove <file>` | Delete a regular file (refuses directories) |
 | `hashline rename <old> <new>` | Rename/move a file (`--force` overwrites destination; creates missing parent dirs — `write` does not) |
 | `hashline guide` | Interactive user guide (`--json` flag accepted) |
-| `hashline serve` | Daemon mode over Unix socket or HTTP |
-| `hashline mcp` | MCP server over stdio (6 tools) |
-| `hashline update` | Self-update the binary from GitHub Releases (`--check` to only compare, `--json` for structured output, `--version <v>` for a specific release) |
+| `hashline serve` | Daemon mode over Unix socket (Unix only) |
+| `hashline mcp` | MCP server over stdio (8 tools) |
 
 ### Patch Operations (hashline patch)
 
@@ -174,24 +173,19 @@ PUT @tmp <12
 | `--dry-run` | `patch` | Show what would change without modifying file |
 | `--safe` | `patch`, `write` | Atomic temp-file + fsync (crash-safe, slower). **Default is a fast direct write — NOT atomic/crash-safe.** |
 | `--emit-anchors` | `patch` | Append a fresh `[path#hash]` + `N:hh|content` listing after the summary so follow-up patches skip the re-read (also `HASHLINE_RETURN_ANCHORS=1`; in `--json` mode adds `updated_anchors`) |
-| `--json` | `read`, `patch`, `find-block`, `write`, `remove`, `rename`, `guide`, `update` | Structured JSON output |
+| `--json` | `read`, `patch`, `find-block`, `write`, `remove`, `rename`, `guide` | Structured JSON output |
 | `--verbose` | `patch`, `write`, `find-block`, `remove`, `rename` | Human-readable format (full file after mutations); conflicts with `--json` |
 | `--pretty` | `find-block` | Formatted JSON output (with `--json`) |
 | `--force` | `write`, `rename` | Overwrite existing destination file |
 | `--detach` | `serve` | Fork to background as daemon |
 | `--pid-file` | `serve` | Write PID to file |
 | `--socket` | `serve` | Unix socket path (default ~/.hashline/daemon.sock) |
-| `--http` | `serve` | HTTP port instead of Unix socket |
-| `--check` | `update` | Only compare installed vs latest release; do not install |
-| `--version <v>` | `update` | Install a specific release version instead of the latest |
 
-**Environment variables** (boolean toggles take a truthy value — `1`, `true`, `yes`, `on`; unset, empty, `0`, or `false` mean off): `HASHLINE_RETURN_ANCHORS=1` (same as `--emit-anchors`), `HASHLINE_URL=http://host:17300` / `HASHLINE_SOCKET=~/.hashline/daemon.sock` (override the daemon endpoint CLI calls route to; normally unnecessary — with neither set, a daemon at the default socket `~/.hashline/daemon.sock` when the file exists, else `127.0.0.1:17300`, is used automatically, and no daemon means local execution; setting either disables default discovery; `HASHLINE_URL` accepts `http(s)://host[:port][/path]` or bare `host[:port]`, default port 17300), `HASHLINE_NO_UPDATE_CHECK=1` (disable update notice), `HASHLINE_RELEASES_BASE_URL` (mirror/test override for release lookups), `HASHLINE_NO_FALLBACK=1` (do not fall back to local execution when an explicitly configured `HASHLINE_SOCKET`/`HASHLINE_URL` daemon is unreachable; implicit default discovery always falls back), `HASHLINE_LOG` / `HASHLINE_LOG_PATH` / `HASHLINE_LOG_MAX_BYTES` (tracing filter / log file path / rotation cap). State lives in `~/.hashline/` resolved via `USERPROFILE`→`HOME` on Windows, `HOME`→`USERPROFILE` elsewhere.
+**Environment variables** (boolean toggles take a truthy value — `1`, `true`, `yes`, `on`; unset, empty, `0`, or `false` mean off): `HASHLINE_RETURN_ANCHORS=1` (same as `--emit-anchors`), `HASHLINE_SOCKET=~/.hashline/daemon.sock` (override the automatically discovered Unix socket), `HASHLINE_NO_FALLBACK=1` (do not fall back to local execution when an explicit socket is unreachable; reject unsupported legacy `HASHLINE_URL` routing), `HASHLINE_LOG` / `HASHLINE_LOG_PATH` / `HASHLINE_LOG_MAX_BYTES` (tracing filter / log file path / rotation cap). State lives in `~/.hashline/` resolved via `USERPROFILE`→`HOME` on Windows, `HOME`→`USERPROFILE` elsewhere.
 
-### Self-Update
+### Local-Only Runtime
 
-- `hashline update` fetches the latest GitHub Release for the platform, verifies the `.sha256` checksum when the release publishes one (a missing checksum asset is not fatal — the download itself is TLS-authenticated), and atomically replaces the running binary.
-- **Update notice:** once per 24h (cached in `~/.hashline/update-check.json`), successful interactive commands print `NOTE update available: latest=<v> installed=<v> (run \`hashline update\`)` to stderr — only when stderr is a terminal, so piped/agent output stays byte-identical.
-- **Disable the notice:** set `HASHLINE_NO_UPDATE_CHECK=1`. **Mirror/test override:** set `HASHLINE_RELEASES_BASE_URL` to redirect all release lookups.
+The binary uses no IP networking at all (no TCP, HTTP, or DNS) and contacts no external services. It has no update command and does not make update-check requests. Local IPC is limited to the Unix-socket daemon (`HASHLINE_SOCKET`) and MCP over stdio; on non-Unix platforms, `serve` is unavailable. Rebuild or reinstall locally to upgrade.
 
 ### Cutting a Release
 
@@ -281,7 +275,7 @@ Prefix convention:
 
 ### JSON Output
 
-`read`, `patch`, `find-block`, `write`, `remove`, `rename`, `guide`, and `update` all support `--json`:
+`read`, `patch`, `find-block`, `write`, `remove`, `rename`, and `guide` all support `--json`:
 
 ```bash
 hashline read sample.rs --json
@@ -296,7 +290,7 @@ Note the two line-entry shapes: `changed[]` entries use `{"type","line","hash","
 
 ### MCP Server
 
-`hashline mcp` runs a stdio JSON-RPC MCP server exposing exactly 6 tools: `read`, `patch`, `write`, `find_block`, `remove_file`, `rename_file`. The `initialize` handshake returns `instructions` with the authoritative usage rules (read→patch→verify, `return_updated_anchors` for chaining). There are no other MCP tools — do not call `ensure_project`, `send_message`, or similar; they do not exist here. (There is no `--proxy-to-daemon` flag; CLI commands reach a running default daemon automatically, with `HASHLINE_URL`/`HASHLINE_SOCKET` as endpoint overrides.)
+`hashline mcp` runs a stdio JSON-RPC MCP server exposing 8 tools: `read`, `patch`, `write`, `find_block`, `search`, `verify`, `remove_file`, `rename_file`. The `initialize` handshake returns `instructions` with the authoritative usage rules (read→patch→verify, `return_updated_anchors` for chaining). There is no `--proxy-to-daemon` flag. CLI commands discover a running default Unix daemon automatically; `HASHLINE_SOCKET` overrides its path.
 
 ### Rules for Agents (MANDATORY)
 

@@ -165,7 +165,7 @@ export function formatHashlineError(
 }
 
 export const HASHLINE_INSTALL_HINT = `Install the hashline CLI first:
-  see https://github.com/quangdang46/hashline#install
+  see the hashline installation instructions
 
 Then make sure the binary is on PATH for pi, or set:
   export HASHLINE_BIN="/path/to/hashline"

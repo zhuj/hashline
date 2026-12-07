@@ -22,10 +22,8 @@ autobenches = false
 default = []
 # Enable SHA-256 window-hash anchor support — used by external tools
 # (notably jcode pre-0.2.x) that need to call into hashline as a
-# library while keeping their existing anchor schema. `sha2` is always
-# compiled (the self-update path uses it to verify release checksums);
-# this flag only gates the module.
-sha256-anchors = []
+# library while keeping their existing anchor schema.
+sha256-anchors = ["dep:sha2"]
 
 [lib]
 name = "hashline"
@@ -52,9 +50,12 @@ tracing-subscriber = { workspace = true }
 # Daemon (serve mode): fork, PID file, socket locking
 libc = "0.2"
 
-# Self-update: HTTPS to GitHub Releases (rustls) + release checksum verification
-ureq = "3.4"
-sha2 = "0.10"
+# SHA-256 window-hash anchors (only with the `sha256-anchors` feature)
+sha2 = { version = "0.10", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# Check ownership before starting or discovering the shared local daemon.
+rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 assert_cmd = "2"

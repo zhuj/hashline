@@ -27,3 +27,6 @@ integration/*
 # rustc Internal Compiler Error dumps
 rustc-ice-*.txt
 .omo/
+
+# dot-local harness state (Structree store, caches, locks, symlinks)
+.local/
